@@ -54,6 +54,16 @@ def check_panel() -> list[Check]:
     return checks
 
 
+def check_voice(transcriber=None) -> Check:
+    from .voice import default_transcriber
+
+    status = (transcriber or default_transcriber()).status()
+    if status.available:
+        return Check(OK, "Voice", f"local Whisper ({status.model})")
+    return Check(INFO, "Voice",
+                 "not installed (optional; install 'vibe2knob[voice]' for speech input)")
+
+
 def check_key(store) -> Check:
     if store.load_settings().provider == "ollama":
         return Check(OK, "Model", "Ollama, no key needed")
@@ -109,7 +119,7 @@ def check_live(hub_port: int = 8765, bridge_factory=None, hub_running=None) -> C
 
 
 def run_checks(store, library: Path | None = None, hub_port: int = 8765) -> list[Check]:
-    checks = [check_python(), *check_panel(), check_key(store)]
+    checks = [check_python(), *check_panel(), check_voice(), check_key(store)]
     checks.append(check_remote_script(library))
     checks.append(check_live(hub_port))
     return checks

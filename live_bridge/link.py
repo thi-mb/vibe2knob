@@ -170,6 +170,10 @@ class LiveLink:
         """Raw pan, -1.0 (50L) to 1.0 (50R)."""
         raise NotSupportedYet("This Live connection can't change panning.")
 
+    def get_send(self, track_index, send_index):
+        """Current raw send level and display string: {"value": float, "display": str | None}."""
+        raise NotSupportedYet("This Live connection can't read sends.")
+
     def set_send(self, track_index, send_index, value):
         """Raw send level, 0.0 to 1.0."""
         raise NotSupportedYet("This Live connection can't change sends.")

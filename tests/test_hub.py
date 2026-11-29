@@ -17,6 +17,7 @@ from vibe2knob.providers.fake import FakeProvider, Reply  # noqa: E402
 from vibe2knob.server import Access, create_app  # noqa: E402
 from vibe2knob.store import MemoryKeys, Store, StoredSettings  # noqa: E402
 from vibe2knob.usage import UsageRecord  # noqa: E402
+from vibe2knob.voice import FakeTranscriber  # noqa: E402
 
 from .conftest import FIXTURES, WIDER_PAD  # noqa: E402
 
@@ -34,11 +35,12 @@ def wider_reply():
 
 
 class Setup:
-    def __init__(self, tmp_path, provider=None, live=None, key="sk-test"):
+    def __init__(self, tmp_path, provider=None, live=None, key="sk-test", transcriber=None):
         self.store = Store(tmp_path, keys=MemoryKeys(key))
         self.live = live if live is not None else FakeLive()
         self.provider = provider or FakeProvider([wider_reply()], title="Wider pad")
         self.examples = [json.loads((FIXTURES / "lead_vocal.json").read_text())]
+        self.transcriber = transcriber or FakeTranscriber(available=False)
 
         def make_provider(settings, api_key):
             if not api_key:
@@ -46,7 +48,8 @@ class Setup:
             return self.provider
 
         self.hub = Hub(self.store, self.live, make_provider=make_provider,
-                       examples=self.examples, make_example=lambda s: FakeLive([s]))
+                       examples=self.examples, make_example=lambda s: FakeLive([s]),
+                       transcriber=self.transcriber)
         self.app = create_app(self.hub, Access(TOKEN, {HOST}), None)
 
 
@@ -108,8 +111,8 @@ def test_welcome(setup):
                              "auto_actions": []}
     assert [e["name"] for e in m["examples"]] == ["Lead Vox"]
     assert m["examples"][0]["devices"] == ["EQ Eight", "Compressor", "Reverb"]
-    assert m["live"]["can_write"] is False
-    assert m["voice"] == {"available": False, "reason": None, "model": None}
+    assert m["live"]["can_write"] is True
+    assert m["voice"]["available"] is False
 
 
 @pytest.mark.parametrize("token,headers", [
@@ -390,17 +393,217 @@ def test_settings_update_saves_the_do_mode_settings(setup):
     assert saved.default_mode == "do" and saved.auto_actions == []
 
 
-def test_messages_this_hub_doesnt_do_yet_are_refused(setup):
-    with TestClient(setup.app) as client, connect(client) as ws:
+def test_do_mode_propose_confirm_skip_and_undo(tmp_path):
+    live = FakeLive()
+    track0 = live.session_summary()["tracks"][0]["name"]
+    track1 = live.session_summary()["tracks"][1]["name"]
+    do_reply = Reply(
+        "I'll solo the first track and mute the second.",
+        ((
+            "propose_actions",
+            {"actions": [
+                {"kind": "solo", "track": track0, "device": None, "send": None,
+                 "parameter": None, "value": "on", "delta_db": None, "raw_value": None},
+                {"kind": "mute", "track": track1, "device": None, "send": None,
+                 "parameter": None, "value": "on", "delta_db": None, "raw_value": None},
+            ]},
+        ),),
+    )
+    s = Setup(tmp_path, provider=FakeProvider([do_reply], title="Solo & mute"), live=live)
+    with TestClient(s.app) as client, connect(client) as ws:
         hello(ws)
-        ws.send_json({"v": 1, "type": "voice.transcribe", "request_id": "v1", "audio": "AAAA",
-                      "mime": "audio/wav"})
-        m = until(ws, "error")
-        assert m["code"] == "bad_request" and m["request_id"] == "v1"
-        assert "voice.transcribe" in m["message"]
-        # The connection is still fine.
-        ws.send_json({"v": 1, "type": "tracks.list", "request_id": "t"})
-        assert until(ws, "tracks")["request_id"] == "t"
+        chat_id = create_chat(ws)
+        # Switch chat to Do mode
+        ws.send_json({"v": 1, "type": "chat.set_mode", "chat_id": chat_id, "mode": "do",
+                      "request_id": "m1"})
+        changed = until(ws, "chat.changed")
+        assert changed["chat"]["mode"] == "do" and changed["request_id"] == "m1"
+
+        ws.send_json({"v": 1, "type": "chat.send", "chat_id": chat_id, "text": "solo and mute"})
+        turn = collect_turn(ws)
+        act_msg = next(m for m in turn if m["type"] == "chat.actions")
+        a0, a1 = act_msg["actions"]
+        assert a0["status"] == "proposed" and a1["status"] == "proposed"
+        assert live.track_state(0)["track"]["mixer"]["solo"] is False
+
+        # Confirm the first, skip the second
+        ws.send_json({"v": 1, "type": "action.confirm", "chat_id": chat_id,
+                      "action_ids": [a0["id"]]})
+        after_confirm = until(ws, "chat.actions")
+        assert after_confirm["actions"][0]["status"] == "applied"
+        assert live.track_state(0)["track"]["mixer"]["solo"] is True
+
+        ws.send_json({"v": 1, "type": "action.skip", "chat_id": chat_id,
+                      "action_ids": [a1["id"]]})
+        after_skip = until(ws, "chat.actions")
+        assert after_skip["actions"][1]["status"] == "skipped"
+        assert live.track_state(1)["track"]["mixer"]["mute"] is False
+
+        # Undo the applied action
+        ws.send_json({"v": 1, "type": "action.undo", "chat_id": chat_id,
+                      "action_ids": [a0["id"]]})
+        after_undo = until(ws, "chat.actions")
+        assert after_undo["actions"][0]["status"] == "undone"
+        assert live.track_state(0)["track"]["mixer"]["solo"] is False
+
+        # Replaying history preserves the latest action statuses
+        ws.send_json({"v": 1, "type": "chat.open", "chat_id": chat_id})
+        hist = until(ws, "chat.history")
+        assert [a["status"] for a in hist["turns"][-1]["actions"]] == ["undone", "skipped"]
+
+
+def test_do_mode_auto_actions_and_default_mode(tmp_path):
+    live = FakeLive()
+    track0 = live.session_summary()["tracks"][0]["name"]
+    do_reply = Reply(
+        "Soloing it now.",
+        ((
+            "propose_actions",
+            {"actions": [
+                {"kind": "solo", "track": track0, "device": None, "send": None,
+                 "parameter": None, "value": "on", "delta_db": None, "raw_value": None},
+            ]},
+        ),),
+    )
+    s = Setup(tmp_path, provider=FakeProvider([do_reply]), live=live)
+    with TestClient(s.app) as client, connect(client) as ws:
+        hello(ws)
+        ws.send_json({"v": 1, "type": "settings.update", "default_mode": "do",
+                      "auto_actions": ["solo"]})
+        until(ws, "settings")
+        # New chat inherits default_mode="do"
+        ws.send_json({"v": 1, "type": "chat.create", "request_id": "c1", "context": {}})
+        created = until(ws, "chat.changed")
+        assert created["chat"]["mode"] == "do"
+        chat_id = created["chat"]["id"]
+
+        ws.send_json({"v": 1, "type": "chat.send", "chat_id": chat_id, "text": "solo it"})
+        turn = collect_turn(ws)
+        act_msg = next(m for m in turn if m["type"] == "chat.actions")
+        assert act_msg["actions"][0]["status"] == "applied"
+        assert live.track_state(0)["track"]["mixer"]["solo"] is True
+
+
+def test_step_apply_applies_on_track_step_and_can_undo(tmp_path):
+    live = FakeLive()
+    t0 = live.track_state(0)["track"]
+    dev = t0["devices"][1]
+    param = next(p for p in dev["parameters"] if p["name"] != "Device On")
+    before_val = param["value"]
+    step_reply = Reply.with_steps(
+        "Turn it up.",
+        [{
+            "action": "adjust", "track": t0["name"], "device": dev["name"], "chain": None,
+            "on_track": True, "parameter": param["name"], "value_range": str(param["max"]),
+            "explanation": "Raise to max.",
+        }],
+        listen_for="Hear the change.",
+    )
+    s = Setup(tmp_path, provider=FakeProvider([step_reply]), live=live)
+    with TestClient(s.app) as client, connect(client) as ws:
+        hello(ws)
+        chat_id = create_chat(ws)
+        ws.send_json({"v": 1, "type": "chat.send", "chat_id": chat_id, "text": "tweak it"})
+        turn = collect_turn(ws)
+        turn_id = turn[-1]["turn_id"]
+
+        ws.send_json({"v": 1, "type": "step.apply", "chat_id": chat_id,
+                      "turn_id": turn_id, "step_index": 0, "request_id": "sa"})
+        applied = until(ws, "chat.actions")
+        assert applied["actions"][0]["status"] == "applied"
+        assert live.parameter_info(0, 1)["parameters"][param["index"]]["value"] == pytest.approx(param["max"])
+
+        # Undo restores prior value
+        ws.send_json({"v": 1, "type": "action.undo", "chat_id": chat_id,
+                      "action_ids": [applied["actions"][0]["id"]]})
+        undone = until(ws, "chat.actions")
+        assert undone["actions"][0]["status"] == "undone"
+        assert live.parameter_info(0, 1)["parameters"][param["index"]]["value"] == pytest.approx(before_val)
+
+
+def test_voice_transcribe_success_and_error(tmp_path):
+    import base64
+
+    s = Setup(tmp_path, transcriber=FakeTranscriber(transcript="make the pad wider"))
+    with TestClient(s.app) as client, connect(client) as ws:
+        w = hello(ws)
+        assert w["voice"] == {"available": True, "reason": None, "model": "fake"}
+        payload = base64.b64encode(b"RIFF\x00\x00\x00\x00WAVE").decode()
+        ws.send_json({"v": 1, "type": "voice.transcribe", "request_id": "v1",
+                      "audio": payload, "mime": "audio/wav"})
+        m = until(ws, "voice.transcript")
+        assert m["request_id"] == "v1" and m["text"] == "make the pad wider" and m["error"] is None
+
+        ws.send_json({"v": 1, "type": "voice.transcribe", "request_id": "v2",
+                      "audio": "!!!bad!!!", "mime": "audio/wav"})
+        err = until(ws, "voice.transcript")
+        assert err["request_id"] == "v2" and err["text"] is None and err["error"]
+
+
+def test_read_only_live_reports_can_write_false(tmp_path):
+    s = Setup(tmp_path, live=FakeLive(writable=False))
+    with TestClient(s.app) as client, connect(client) as ws:
+        w = hello(ws)
+    assert w["live"]["connected"] is True and w["live"]["can_write"] is False
+
+
+def test_check_writes_is_cached_across_selection_changes(tmp_path):
+    live = FakeLive()
+    calls = 0
+    orig = live.check_writes
+
+    def counted():
+        nonlocal calls
+        calls += 1
+        return orig()
+
+    live.check_writes = counted
+    s = Setup(tmp_path, live=live)
+    with TestClient(s.app) as client, connect(client) as ws:
+        hello(ws)
+        assert calls == 1
+        live.select(1)
+        until(ws, "live.status")
+        live.select(2)
+        until(ws, "live.status")
+        assert calls == 1  # cached per connection, never writes on track clicks
+
+
+def test_duplicate_confirm_is_idempotent_and_preserves_undo(tmp_path):
+    live = FakeLive()
+    track0 = live.session_summary()["tracks"][0]["name"]
+    do_reply = Reply(
+        "Soloing it.",
+        ((
+            "propose_actions",
+            {"actions": [
+                {"kind": "solo", "track": track0, "device": None, "send": None,
+                 "parameter": None, "value": "on", "delta_db": None, "raw_value": None},
+            ]},
+        ),),
+    )
+    s = Setup(tmp_path, provider=FakeProvider([do_reply]), live=live)
+    with TestClient(s.app) as client, connect(client) as ws:
+        hello(ws)
+        chat_id = create_chat(ws)
+        ws.send_json({"v": 1, "type": "chat.set_mode", "chat_id": chat_id, "mode": "do"})
+        until(ws, "chat.changed")
+        ws.send_json({"v": 1, "type": "chat.send", "chat_id": chat_id, "text": "solo"})
+        turn = collect_turn(ws)
+        aid = next(m for m in turn if m["type"] == "chat.actions")["actions"][0]["id"]
+
+        # Send two rapid confirms back to back
+        ws.send_json({"v": 1, "type": "action.confirm", "chat_id": chat_id, "action_ids": [aid]})
+        ws.send_json({"v": 1, "type": "action.confirm", "chat_id": chat_id, "action_ids": [aid]})
+        until(ws, "chat.actions")
+        until(ws, "chat.actions")
+        assert live.track_state(0)["track"]["mixer"]["solo"] is True
+
+        # Undo must still restore False (before_raw was not overwritten by 2nd confirm)
+        ws.send_json({"v": 1, "type": "action.undo", "chat_id": chat_id, "action_ids": [aid]})
+        undone = until(ws, "chat.actions")
+        assert undone["actions"][0]["status"] == "undone"
+        assert live.track_state(0)["track"]["mixer"]["solo"] is False
 
 
 def test_switching_provider_resets_the_model(setup):

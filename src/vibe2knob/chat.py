@@ -23,20 +23,21 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Callable, Iterator, Literal, Union
+from typing import Annotated, Callable, Iterable, Iterator, Literal, Union
 
 from pydantic import BaseModel, Field
 
+from .actions import StoredAction, apply_action, format_action
 from .advice import Step, format_step
 from .knowledge import Term, load_terms, match_terms
 from .prompt import build_chat_system_prompt, build_chat_user_message
-from .protocol import ChatSummary, ContextSet, TrackRef
+from .protocol import ActionKind, ChatMode, ChatSummary, ContextSet, TrackRef
 from .providers import Provider, ProviderError
 from .providers.base import Done, Error, Phase, TextDelta, ToolCall
 from .session import (LiveView, SessionSummary, as_summary, as_track_state, describe_summary,
                       read_arrangement, read_session_view)
 from .state import Device, TrackState, TrackType
-from .tools import BUDGET_USED, Look, ToolContext, ToolOutcome, ToolRegistry, default_tools
+from .tools import BUDGET_USED, Look, ToolContext, ToolOutcome, ToolRegistry, default_tools, do_tools
 from .usage import Sizes, UsageRecord, split_parts
 
 log = logging.getLogger("vibe2knob.chat")
@@ -94,6 +95,9 @@ class AssistantTurn(BaseModel):
     looked_at: list[LookedAt] = Field(
         default_factory=list, description="Tracks the model read with read tools."
     )
+    actions: list[StoredAction] = Field(
+        default_factory=list, description="Do mode actions proposed or applied on this turn."
+    )
     usage: dict = Field(
         default_factory=dict,
         description="The provider's raw counts, summed over the turn's rounds (`rounds`).",
@@ -119,13 +123,14 @@ class Chat(BaseModel):
     id: str = Field(default_factory=_new_id)
     title: str | None = None
     context: ContextSet = Field(default_factory=ContextSet)
+    mode: ChatMode = "teach"
     turns: list[Turn] = Field(default_factory=list)
     created_at: str = Field(default_factory=_now)
     updated_at: str = Field(default_factory=_now)
 
     def summary(self) -> ChatSummary:
         return ChatSummary(id=self.id, title=self.title, context=self.context,
-                           updated_at=self.updated_at)
+                           updated_at=self.updated_at, mode=self.mode)
 
     def last_answer(self) -> AssistantTurn | None:
         for t in reversed(self.turns):
@@ -205,6 +210,13 @@ class TurnSteps:
 
 
 @dataclass
+class TurnActions:
+    turn_id: str
+    actions: list[StoredAction]
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
 class TurnError:
     turn_id: str
     message: str
@@ -223,8 +235,8 @@ class ChatTitled:
     record: UsageRecord | None = None  # what naming the chat used
 
 
-ChatEvent = Union[TurnStarted, TurnStatus, TurnLooked, TurnText, TurnSteps, TurnError, TurnDone,
-                  ChatTitled]
+ChatEvent = Union[TurnStarted, TurnStatus, TurnLooked, TurnText, TurnSteps, TurnActions,
+                  TurnError, TurnDone, ChatTitled]
 
 
 @dataclass
@@ -347,6 +359,9 @@ def render_answer(turn: AssistantTurn) -> str:
         if turn.caution:
             lines.append(f"Watch out: {turn.caution}")
         parts.append("\n".join(lines) + "]")
+    if turn.actions:
+        lines = ["[Actions:"] + [format_action(a) for a in turn.actions]
+        parts.append("\n".join(lines) + "]")
     if turn.looked_at:
         parts.append("(looked at " + ", ".join(t.name for t in turn.looked_at) + ")")
     return "\n\n".join(p for p in parts if p)
@@ -363,8 +378,16 @@ class ChatEngine:
                  tools: ToolRegistry | None = None):
         self.provider = provider
         self.terms = terms if terms is not None else load_terms()
+        self._custom_tools = tools
         self.tools = tools or default_tools()
-        self.system = build_chat_system_prompt(self.terms)
+        self.system = build_chat_system_prompt(self.terms, mode="teach")
+        self._do_tools = do_tools()
+        self._do_system = build_chat_system_prompt(self.terms, mode="do")
+
+    def _for_mode(self, mode: ChatMode) -> tuple[str, ToolRegistry]:
+        if mode == "do":
+            return self._do_system, self._custom_tools or self._do_tools
+        return self.system, self.tools
 
     def build_messages(self, chat: Chat, request: str, ctx: TurnContext) -> list[dict]:
         """The history as text, then the newest user message with a fresh context block."""
@@ -394,7 +417,15 @@ class ChatEngine:
         messages.append({"role": "user", "content": content})
         return messages
 
-    def send(self, chat: Chat, text: str, live: LiveView | None = None) -> Iterator[ChatEvent]:
+    def send(
+        self,
+        chat: Chat,
+        text: str,
+        live: LiveView | None = None,
+        *,
+        auto_actions: Iterable[ActionKind] = (),
+        can_write: bool | None = None,
+    ) -> Iterator[ChatEvent]:
         """Run one turn: read Live, stream the answer, and append both turns to `chat`.
 
         The model may call read tools; then the engine runs them, appends the results and
@@ -410,6 +441,7 @@ class ChatEngine:
         messages = self.build_messages(chat, text, ctx)
         chat.turns.append(UserTurn(text=text))
         yield TurnStatus(turn.id, "thinking")
+        system, tools = self._for_mode(chat.mode)
         only = ctx.detail[0][2] if len(ctx.detail) == 1 else None
         tool_ctx = ToolContext(ctx.check_tracks(), only, live=live, summary=ctx.summary,
                                detail={i for _, i, _ in ctx.detail}, reads_left=MAX_READS)
@@ -424,7 +456,7 @@ class ChatEngine:
             round_text: list[str] = []
             tool_calls: list[ToolCall] = []
             done: Done | None = None
-            for event in self._stream(messages):
+            for event in self._stream(messages, system, tools):
                 if isinstance(event, TextDelta):
                     if not round_text and prose and not prose[-1][-1:].isspace():
                         prose.append("\n\n")
@@ -437,7 +469,7 @@ class ChatEngine:
                         event.id = f"call_{call}_{len(tool_calls)}"
                     tool_calls.append(event)
                 elif isinstance(event, Phase):
-                    if self.tools.kind(event.tool) != "read":
+                    if tools.kind(event.tool) != "read":
                         yield TurnStatus(turn.id, event.name)
                 elif isinstance(event, Done):
                     done = event
@@ -450,12 +482,12 @@ class ChatEngine:
             results: dict[str, str] = {}
             reads = []
             for c in tool_calls:
-                if self.tools.kind(c.name) == "read":
+                if tools.kind(c.name) == "read":
                     reads.append(c)
                     calls_chars += len(json.dumps(c.input))
                     continue
                 steps_chars += len(json.dumps(c.input))
-                outcome = self.tools.handle(c.name, c.input, tool_ctx)
+                outcome = tools.handle(c.name, c.input, tool_ctx)
                 turn.warnings += outcome.warnings
                 results[c.id] = outcome.result or "Shown to the user."
                 if outcome.steps is not None and outcome.steps.steps:
@@ -464,17 +496,29 @@ class ChatEngine:
                     turn.caution = outcome.steps.caution
                     yield TurnSteps(turn.id, turn.steps, turn.listen_for, turn.caution,
                                     list(outcome.warnings))
+                if outcome.actions:
+                    auto = set(auto_actions)
+                    writable = (
+                        can_write if can_write is not None
+                        else bool(live is not None and hasattr(live, "check_writes") and live.check_writes())
+                    )
+                    resolved = [
+                        apply_action(a, live) if (auto and writable and a.status == "proposed" and a.kind in auto)
+                        else a
+                        for a in outcome.actions
+                    ]
+                    turn.actions.extend(resolved)
             if not reads or call == last_call:
                 break
             over = read_rounds >= MAX_READ_ROUNDS
             read_rounds += 0 if over else 1
-            what = [d for c in reads if (d := self.tools.status(c.name, c.input))]
+            what = [d for c in reads if (d := tools.status(c.name, c.input))]
             if what and not over and tool_ctx.reads_left > 0:
                 yield TurnStatus(turn.id, "reading", "Reading " + "; ".join(what))
             seen = len(tool_ctx.looked)
             for c in reads:
                 outcome = (ToolOutcome(result=BUDGET_USED) if over
-                           else self.tools.handle(c.name, c.input, tool_ctx))
+                           else tools.handle(c.name, c.input, tool_ctx))
                 turn.warnings += outcome.warnings
                 results[c.id] = outcome.result or ""
             new = tool_ctx.looked[seen:]
@@ -495,13 +539,15 @@ class ChatEngine:
         turn.usage = _sum_usage(usages)
         record = None
         if turn.usage:
-            sizes = self._sizes(rounds, text)
+            sizes = self._sizes(rounds, text, system, tools)
             sizes.answer, sizes.steps = len(turn.text) + calls_chars, steps_chars
             record = turn.usage_record(chat.id, self.provider.name,
                                        getattr(self.provider, "model", None))
             turn.parts = record.parts = split_parts(record, sizes)
         chat.turns.append(turn)
         chat.updated_at = _now()
+        if turn.actions:
+            yield TurnActions(turn.id, list(turn.actions))
         yield TurnDone(turn.id, turn.usage, record)
         if chat.title is None and turn.error is None:
             title = self.title_for(text, turn.text)
@@ -521,19 +567,22 @@ class ChatEngine:
         known = {s.track.index for s in full}
         tool_ctx.tracks = full + [s for s in tool_ctx.tracks if s.track.index not in known]
 
-    def _sizes(self, rounds: list[list[dict]], request: str) -> Sizes:
+    def _sizes(self, rounds: list[list[dict]], request: str, system: str | None = None,
+               tools: ToolRegistry | None = None) -> Sizes:
         """How long each part of the prompt was over the turn's rounds, plus exact counts of
         the instructions and tools if the provider has them.
 
         Each round resends the instructions, tools and history. What it adds after the
         user's message (earlier rounds and read results) counts as live.
         """
+        system = self.system if system is None else system
+        tools = self.tools if tools is None else tools
         first = rounds[0]
         newest = len(first) - 1  # the user's message with the context block
         sizes = Sizes()
         for messages in rounds:
-            sizes.instructions += len(self.system)
-            sizes.tools += len(json.dumps([s.input_schema for s in self.tools.specs()]))
+            sizes.instructions += len(system)
+            sizes.tools += len(json.dumps([s.input_schema for s in tools.specs()]))
             sizes.history += sum(_length(m) for m in messages[:newest])
             sizes.message += len(request)
             sizes.live += max(0, _length(messages[newest]) - len(request))
@@ -541,7 +590,7 @@ class ChatEngine:
         count_parts = getattr(self.provider, "count_parts", None)
         if count_parts is not None:
             try:
-                exact = count_parts(self.system, self.tools.specs()) or {}
+                exact = count_parts(system, tools.specs()) or {}
             except Exception:  # noqa: BLE001 - the split falls back to estimates
                 exact = {}
             sizes.exact = {k: v * len(rounds) for k, v in exact.items()}
@@ -555,9 +604,14 @@ class ChatEngine:
         return UsageRecord.from_raw(raw, kind=kind, chat_id=chat_id, provider=self.provider.name,
                                     model=getattr(self.provider, "model", None))
 
-    def _stream(self, messages: list[dict]) -> Iterator:
+    def _stream(self, messages: list[dict], system: str | None = None,
+                tools: ToolRegistry | None = None) -> Iterator:
         try:
-            yield from self.provider.stream_chat(self.system, messages, self.tools.specs())
+            yield from self.provider.stream_chat(
+                self.system if system is None else system,
+                messages,
+                (self.tools if tools is None else tools).specs(),
+            )
         except ProviderError as e:
             yield Error(str(e))
 
