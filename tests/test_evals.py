@@ -261,3 +261,21 @@ def test_do_mode_eval_cases_run_and_grade(tmp_path):
     [bad_res] = run_cases(cases, FakeProvider([dishonest]), CASES.parent, echo=lambda *_: None, chat=True)
     failed = {c.name for c in bad_res.runs[0].checks if not c.passed}
     assert "proposes instead of claiming already done" in failed
+
+
+def test_width_eval_grades_the_target_value():
+    from vibe2knob.providers.fake import FakeProvider, Reply
+
+    case = next(c for c in load_cases(CASES) if c.id == "do-pad-utility-width")
+    for value, expected in (("130 %", True), ("0 %", False)):
+        [result] = run_cases(
+            [case],
+            FakeProvider([Reply("I'll adjust the width.", (("propose_actions", {"actions": [{
+                "kind": "parameter", "track": "Warm Pad", "device": "Utility",
+                "parameter": "Stereo Width", "value": value,
+            }]}),))]),
+            CASES.parent,
+            echo=lambda *_: None,
+            chat=True,
+        )
+        assert result.passed is expected

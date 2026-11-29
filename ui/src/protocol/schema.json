@@ -92,9 +92,22 @@
             "applied",
             "skipped",
             "failed",
-            "undone"
+            "undone",
+            "unconfirmed"
           ],
           "type": "string"
+        },
+        "step_index": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The Teach step that created this action."
         },
         "note": {
           "anyOf": [
@@ -119,6 +132,7 @@
         "before",
         "after",
         "status",
+        "step_index",
         "note"
       ],
       "title": "Action",
@@ -272,6 +286,18 @@
           "description": "Protocol version.",
           "type": "integer"
         },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set by the client; echoed on the hub's reply or error."
+        },
         "type": {
           "const": "chat.actions",
           "default": "chat.actions",
@@ -292,6 +318,7 @@
       },
       "required": [
         "v",
+        "request_id",
         "type",
         "chat_id",
         "turn_id",

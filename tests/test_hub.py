@@ -511,6 +511,7 @@ def test_step_apply_applies_on_track_step_and_can_undo(tmp_path):
                       "turn_id": turn_id, "step_index": 0, "request_id": "sa"})
         applied = until(ws, "chat.actions")
         assert applied["actions"][0]["status"] == "applied"
+        assert applied["request_id"] == "sa" and applied["actions"][0]["step_index"] == 0
         assert live.parameter_info(0, 1)["parameters"][param["index"]]["value"] == pytest.approx(param["max"])
 
         # Undo restores prior value
@@ -519,6 +520,18 @@ def test_step_apply_applies_on_track_step_and_can_undo(tmp_path):
         undone = until(ws, "chat.actions")
         assert undone["actions"][0]["status"] == "undone"
         assert live.parameter_info(0, 1)["parameters"][param["index"]]["value"] == pytest.approx(before_val)
+
+        # A saved step must never pick up whatever moved into the old index.
+        clone = live.track_state(0)
+        clone["track"]["index"] = 0
+        clone["track"]["name"] = "Another Guitar"
+        live._states[0] = clone
+        writes = list(live.writes)
+        ws.send_json({"type": "step.apply", "chat_id": chat_id, "turn_id": turn_id,
+                      "step_index": 0, "request_id": "stale"})
+        error = until(ws, "error")
+        assert error["request_id"] == "stale" and "track moved" in error["message"]
+        assert live.writes == writes
 
 
 def test_voice_transcribe_success_and_error(tmp_path):

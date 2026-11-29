@@ -27,6 +27,7 @@ const STATUS_BADGE: Partial<Record<Action["status"], string>> = {
   skipped: "SKIPPED",
   undone: "UNDONE",
   failed: "FAILED",
+  unconfirmed: "UNCONFIRMED",
 };
 
 interface ActionListProps {
@@ -120,20 +121,20 @@ export function ActionList({ actions, canWrite, onConfirm, onSkip, onUndo }: Act
                       </button>
                     </>
                   )}
-                  {a.status === "applied" && (
+                  {(a.status === "applied" || a.status === "unconfirmed") && (
                     <button
                       type="button"
                       className="action-btn undo"
                       disabled={!canWrite || rowBusy}
                       title={canWrite ? undefined : "Connect Live to undo"}
-                      aria-label={`Undo ${a.track.name} ${label}`}
+                      aria-label={`${a.status === "unconfirmed" ? "Check and undo" : "Undo"} ${a.track.name} ${label}`}
                       onClick={() => {
                         markBusy([a.id]);
                         onUndo([a.id]);
                       }}
                     >
                       <Icon name="undo" size={12} strokeWidth={2.2} />
-                      Undo
+                      {a.status === "unconfirmed" ? "Check and undo" : "Undo"}
                     </button>
                   )}
                 </div>

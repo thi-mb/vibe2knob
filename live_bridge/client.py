@@ -5,13 +5,15 @@ project depends on lives in this file. If Live or AbletonOSC changes, this is th
 only place that should need fixing.
 """
 
+import json
 import threading
 import time
+from uuid import uuid4
 
 from .curves import volume_display
 from .link import (ARRANGEMENT_SCHEMA_VERSION, CONNECTED, OFFLINE, RECONNECTING,
                    SESSION_VIEW_SCHEMA_VERSION, SUMMARY_SCHEMA_VERSION, LiveError, LiveLink,
-                   NotSupportedYet, check_range, mute_display, pan_display, took)
+                   NotSupportedYet, WriteUnconfirmed, check_range, mute_display, pan_display, took)
 from .osc import OscClient
 
 __all__ = ["LiveBridge", "LiveError", "NotSupportedYet"]
@@ -21,6 +23,11 @@ SCHEMA_VERSION = 1
 _SELECTED = "/live/view/get/selected_track"
 _LISTEN_SELECTED = "/live/view/start_listen/selected_track"
 _STOP_LISTEN_SELECTED = "/live/view/stop_listen/selected_track"
+_WRITE_CAPABILITIES = "/vibe2knob/capabilities"
+_WRITE_CONTEXT = "/vibe2knob/context"
+_WRITE_DISPLAY = "/vibe2knob/display"
+_GUARDED_WRITE = "/vibe2knob/write"
+_WRITE_RECEIPT = "/vibe2knob/receipt"
 
 # How many leading reply args identify the object (track id, device id, ...).
 _KEY_LEN = {
@@ -35,6 +42,9 @@ _KEY_LEN = {
     "/live/device/get/class_name": 2,
     # Replies carry the track and the send index.
     "/live/track/get/send": 2,
+    **{address: 1 for address in (
+        _WRITE_CAPABILITIES, _WRITE_CONTEXT, _WRITE_DISPLAY, _GUARDED_WRITE, _WRITE_RECEIPT
+    )},
 }
 
 # Writes. AbletonOSC sends no reply to a set, so each one is followed by a read in the same
@@ -567,11 +577,46 @@ class LiveBridge(LiveLink):
                 "parameters": state["parameters"]}
 
     def check_writes(self):
-        reply = self._request("/live/track/get/mute", [0])
-        if not reply:
-            return False
+        reply = self._request(_WRITE_CAPABILITIES, [uuid4().hex], self._quick)
+        return bool(reply and reply[0] == "1")
+
+    def write_context(self):
+        """Snapshot the open Set and its track, device and return identities."""
+        return self._write_reply(_WRITE_CONTEXT, uuid4().hex, timeout=self._quick)
+
+    def resolve_parameter_value(self, target, value, label):
+        result = self._write_reply(_WRITE_DISPLAY, uuid4().hex, {
+            "target": target, "value": value, "label": label,
+        })
+        if result is None:
+            raise LiveError("Live didn't return a display value for this parameter.")
+        return result["value"], result["display"]
+
+    def guarded_write(self, target, value, expected, request_id):
         try:
-            self._set_track("mute", 0, int(bool(reply[0])), int(bool(reply[0])))
-        except LiveError:
-            return False
-        return True
+            result = self._write_reply(_GUARDED_WRITE, request_id, {
+                "target": target, "value": value, "expected": expected,
+            })
+        except OSError as exc:
+            raise LiveError(f"Couldn't send the write to Live: {exc}") from exc
+        if result is None:
+            result = self.write_receipt(request_id)
+        if result is None:
+            raise WriteUnconfirmed("Live hasn't confirmed this write yet.")
+        return result
+
+    def write_receipt(self, request_id):
+        try:
+            return self._write_reply(_WRITE_RECEIPT, request_id)
+        except OSError:
+            return None
+
+    def _write_reply(self, address, request_id, payload=None, timeout=None):
+        args = [request_id] if payload is None else [request_id, json.dumps(payload)]
+        reply = self._request(address, args, timeout)
+        if not reply:
+            return None
+        result = json.loads(reply[0])
+        if result and "error" in result:
+            raise LiveError(result["error"])
+        return result

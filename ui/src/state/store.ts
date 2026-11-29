@@ -92,6 +92,7 @@ export interface PanelState {
   testResult: string | null;
   /** The request_id of a chat.create we sent, so its chat.changed opens the new tab. */
   pendingCreate: string | null;
+  pendingSteps: Record<string, { turnId: string; stepIndex: number }>;
   /** The last error that doesn't belong to a chat. */
   notice: string | null;
   /** Settings › Usage: the range picked and the hub's latest report for it. */
@@ -122,6 +123,7 @@ export const initialState: PanelState = {
   view: "chat",
   testResult: null,
   pendingCreate: null,
+  pendingSteps: {},
   notice: null,
   usageRange: "30d",
   usage: null,
@@ -136,6 +138,7 @@ export type Action =
   | { type: "connection"; connection: Connection }
   | { type: "select-chat"; chatId: string }
   | { type: "creating-chat"; requestId: string }
+  | { type: "step-applying"; requestId: string; turnId: string; stepIndex: number }
   | { type: "user-sent"; chatId: string; requestId: string; text: string; at: string }
   | { type: "show"; view: View }
   | { type: "usage-range"; range: UsageRange }
@@ -160,6 +163,14 @@ function blankTurn(id: string, role: Turn["role"], at: string): Turn {
     looked_at: [],
     actions: [],
   };
+}
+
+function finishStep(state: PanelState, requestId: string | null, turnId?: string): PanelState {
+  if (requestId === null) return state;
+  const pending = state.pendingSteps[requestId];
+  if (!pending || (turnId !== undefined && pending.turnId !== turnId)) return state;
+  const { [requestId]: _completed, ...pendingSteps } = state.pendingSteps;
+  return { ...state, pendingSteps };
 }
 
 function fromHistory(turn: ChatTurn): Turn {
@@ -249,6 +260,7 @@ function onHub(state: PanelState, m: HubEnvelope): PanelState {
         // A turn still running on the hub says so again with its next chat.status.
         progress: {},
         pendingCreate: null,
+        pendingSteps: {},
         // The hub sends usage.budget right after the welcome when a limit is set.
         budget: null,
         voice: m.voice,
@@ -329,6 +341,7 @@ function onHub(state: PanelState, m: HubEnvelope): PanelState {
         budget: m.settings.monthly_budget_usd === null ? null : state.budget,
       };
     case "error": {
+      state = finishStep(state, m.request_id);
       if (m.chat_id && m.turn_id) {
         return withTurn(state, m.chat_id, m.turn_id, (t) => ({ ...t, error: m.message }));
       }
@@ -341,6 +354,7 @@ function onHub(state: PanelState, m: HubEnvelope): PanelState {
       return { ...next, transcribing, notice: m.message };
     }
     case "chat.actions": {
+      state = finishStep(state, m.request_id, m.turn_id);
       const existing = (state.turns[m.chat_id] ?? []).find((t) => t.id === m.turn_id);
       const updated = withTurn(state, m.chat_id, m.turn_id, (t) => ({ ...t, actions: m.actions }));
       return existing?.pending ? writing(updated, m.chat_id) : updated;
@@ -367,7 +381,12 @@ export function reducer(state: PanelState, action: Action): PanelState {
         ...state,
         connection: action.connection,
         ready: action.connection === "open" ? state.ready : false,
+        pendingSteps: action.connection === "open" ? state.pendingSteps : {},
       };
+    case "step-applying": {
+      const { requestId, turnId, stepIndex } = action;
+      return { ...state, pendingSteps: { ...state.pendingSteps, [requestId]: { turnId, stepIndex } } };
+    }
     case "select-chat":
       return { ...state, activeChatId: action.chatId, view: "chat" };
     case "creating-chat":

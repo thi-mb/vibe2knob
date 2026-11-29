@@ -252,9 +252,10 @@ class Hub:
 
     # Sending
 
-    def broadcast(self, message: BaseModel) -> None:
+    def broadcast(self, message: BaseModel, *, exclude: Connection | None = None) -> None:
         for conn in list(self.connections):
-            conn.send(message)
+            if conn is not exclude:
+                conn.send(message)
 
     def publish(self, message: BaseModel) -> None:
         """Broadcast from any thread, keeping the order messages were published in."""
@@ -523,6 +524,15 @@ class Hub:
                                        message=f"No step {m.step_index} on turn {m.turn_id}."))
                 return
             step = turn.steps[m.step_index]
+            if turn.write_context is None:
+                conn.send(ErrorMessage(request_id=m.request_id, code="live",
+                                       message="This step has no Live Set identity. Ask for an updated step."))
+                return
+            if any(a.step_index == m.step_index and a.status in ("applied", "unconfirmed")
+                   for a in turn.actions):
+                conn.send(ChatActions(request_id=m.request_id, chat_id=chat.id, turn_id=turn.id,
+                                      actions=[a.as_protocol() for a in turn.actions]))
+                return
             live = self._live_view()
             if live is None:
                 conn.send(ErrorMessage(request_id=m.request_id, code="live",
@@ -533,7 +543,9 @@ class Hub:
                 summary = as_summary(live.session_summary())
                 snaps = list(turn.snapshots.values())
                 default_track = snaps[0] if len(snaps) == 1 else None
-                proposed = action_from_step(step, live, summary, snaps, default_track)
+                proposed = action_from_step(step, live, summary, snaps, default_track,
+                                            context=turn.write_context)
+                proposed.step_index = m.step_index
                 applied = apply_action(proposed, live) if proposed.status == "proposed" else proposed
                 turn.actions.append(applied)
                 self._save_chat(chat)
@@ -546,10 +558,10 @@ class Hub:
             except Exception as e:  # noqa: BLE001
                 conn.send(ErrorMessage(request_id=m.request_id, code="live", message=str(e)))
                 return
-            self.broadcast(ChatActions(
-                chat_id=chat.id, turn_id=turn.id,
-                actions=[a.as_protocol() for a in turn.actions],
-            ))
+            update = ChatActions(chat_id=chat.id, turn_id=turn.id,
+                                 actions=[a.as_protocol() for a in turn.actions])
+            conn.send(update.model_copy(update={"request_id": m.request_id}))
+            self.broadcast(update, exclude=conn)
 
     async def _on_VoiceTranscribe(self, conn: Connection, m: VoiceTranscribe) -> None:
         task = asyncio.create_task(self._transcribe(conn, m))

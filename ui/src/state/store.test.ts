@@ -177,11 +177,11 @@ describe("reducer", () => {
     let s = welcomed();
     const act = {
       id: "a1", kind: "solo" as const, track: track(0, "Beat"), device: null, send: null, parameter: null,
-      before: "off", after: "on", status: "proposed" as const, note: null,
+      before: "off", after: "on", status: "proposed" as const, step_index: null, note: null,
     };
-    s = reducer(s, hub({ v: 1, type: "chat.actions", chat_id: "b", turn_id: "t1", actions: [act] }));
+    s = reducer(s, hub({ v: 1, type: "chat.actions", request_id: null, chat_id: "b", turn_id: "t1", actions: [act] }));
     expect(s.turns.b[0].actions).toEqual([act]);
-    s = reducer(s, hub({ v: 1, type: "chat.actions", chat_id: "b", turn_id: "t1", actions: [{ ...act, status: "applied" }] }));
+    s = reducer(s, hub({ v: 1, type: "chat.actions", request_id: null, chat_id: "b", turn_id: "t1", actions: [{ ...act, status: "applied" }] }));
     expect(s.turns.b[0].actions[0].status).toBe("applied");
 
     s = reducer(s, { type: "voice-started", requestId: "v1" });
