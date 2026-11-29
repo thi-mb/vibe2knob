@@ -12,6 +12,7 @@
 
 import type { SocketLike } from "./client";
 import type {
+  Action,
   ChatSummary,
   ChatTurn,
   ClientEnvelope,
@@ -23,6 +24,7 @@ import type {
   TrackRef,
   Usage,
   UsageReport,
+  VoiceStatus,
 } from "../protocol/types";
 
 const TRACKS: TrackRef[] = [
@@ -275,6 +277,7 @@ export class FakeHub {
   private chats: FakeChat[];
   private live: LiveStatus;
   private settings: Settings;
+  private voice: VoiceStatus;
   private sockets = new Set<FakeSocket>();
   private wordDelay: number;
   private phaseDelay: number;
@@ -309,10 +312,14 @@ export class FakeHub {
     }
     const model = limit === null ? "claude-haiku-5-5" : "claude-sonnet-5-5";
     this.settings = { provider: "claude", model, api_key_set: !firstRun, monthly_budget_usd: limit, default_mode: "teach", auto_actions: [] };
+    this.voice =
+      this.scenario === "novoice"
+        ? { available: false, reason: "Install vibe2knob[voice] for speech input.", model: null }
+        : { available: true, reason: null, model: "base.en" };
     this.live =
       this.scenario === "offline"
         ? { connected: false, selected_track: null, detail: "AbletonOSC isn't answering on port 11000.", example: null, can_write: false }
-        : { connected: true, selected_track: TRACKS[2], detail: null, example: null, can_write: false };
+        : { connected: true, selected_track: TRACKS[2], detail: null, example: null, can_write: true };
   }
 
   socket(): SocketLike {
@@ -332,7 +339,7 @@ export class FakeHub {
 
   setLiveConnected(connected: boolean): void {
     this.live = connected
-      ? { connected: true, selected_track: TRACKS[2], detail: null, example: null, can_write: false }
+      ? { connected: true, selected_track: TRACKS[2], detail: null, example: null, can_write: true }
       : { connected: false, selected_track: null, detail: "Live isn't running.", example: null, can_write: false };
     this.broadcast({ v: 1, type: "live.status", live: this.live });
   }
@@ -361,9 +368,9 @@ export class FakeHub {
     switch (m.type) {
       case "hello":
         socket.deliver({
-          v: 1, type: "welcome", hub_version: "0.1.0-fake",
+          v: 1, type: "welcome", hub_version: "0.3.0-fake",
           chats: this.chats.map((c) => c.summary), live: this.live, settings: this.settings, examples: EXAMPLES,
-          voice: { available: false, reason: "The fake hub has no speech model.", model: null },
+          voice: this.voice,
         });
         this.sendBudget(socket);
         return;
@@ -373,11 +380,85 @@ export class FakeHub {
       case "chat.create": {
         const context: ContextSet = { follow_selection: m.context?.follow_selection ?? true, pinned: m.context?.pinned ?? [] };
         const chat: FakeChat = {
-          summary: { id: `c-${this.nextId++}`, title: null, context, updated_at: new Date().toISOString(), usage: null, title_usage: null, context_tokens: null, context_window: null, mode: "teach" },
+          summary: {
+            id: `c-${this.nextId++}`, title: null, context, updated_at: new Date().toISOString(),
+            usage: null, title_usage: null, context_tokens: null, context_window: null,
+            mode: this.settings.default_mode,
+          },
           turns: [],
         };
         this.chats.push(chat);
         this.broadcast({ v: 1, type: "chat.changed", request_id, chat: chat.summary });
+        return;
+      }
+      case "chat.set_mode": {
+        const chat = this.find(m.chat_id);
+        if (!chat) return this.notFound(socket, request_id, m.chat_id);
+        chat.summary = { ...chat.summary, mode: m.mode, updated_at: new Date().toISOString() };
+        this.broadcast({ v: 1, type: "chat.changed", request_id, chat: chat.summary });
+        return;
+      }
+      case "action.confirm":
+      case "action.skip":
+      case "action.undo": {
+        const chat = this.find(m.chat_id);
+        if (!chat) return this.notFound(socket, request_id, m.chat_id);
+        const turn = [...chat.turns].reverse().find(
+          (t) => t.role === "assistant" && m.action_ids.every((id) => t.actions.some((a) => a.id === id)),
+        );
+        if (!turn) {
+          socket.deliver({ v: 1, type: "error", request_id, code: "not_found", message: "Actions not found.", chat_id: null, turn_id: null });
+          return;
+        }
+        const ids = new Set(m.action_ids);
+        turn.actions = turn.actions.map((a) => {
+          if (!ids.has(a.id)) return a;
+          if (m.type === "action.confirm" && a.status === "proposed") return { ...a, status: "applied" };
+          if (m.type === "action.skip" && a.status === "proposed") return { ...a, status: "skipped" };
+          if (m.type === "action.undo" && a.status === "applied") return { ...a, status: "undone", note: null };
+          return a;
+        });
+        this.broadcast({ v: 1, type: "chat.actions", chat_id: m.chat_id, turn_id: turn.id, actions: turn.actions });
+        return;
+      }
+      case "step.apply": {
+        const chat = this.find(m.chat_id);
+        if (!chat) return this.notFound(socket, request_id, m.chat_id);
+        const turn = chat.turns.find((t) => t.role === "assistant" && t.id === m.turn_id);
+        const stepItem = turn?.steps?.[m.step_index];
+        if (!turn || !stepItem) {
+          socket.deliver({ v: 1, type: "error", request_id, code: "not_found", message: "Step not found.", chat_id: null, turn_id: null });
+          return;
+        }
+        const track = (stepItem.track ? TRACKS.find((t) => t.name === stepItem.track) : null) ?? this.live.selected_track ?? TRACKS[2];
+        const act: Action = {
+          id: `act-${this.nextId++}`,
+          kind: stepItem.action === "adjust" ? "parameter" : "device_on",
+          track,
+          device: stepItem.device,
+          send: null,
+          parameter: stepItem.action === "adjust" ? stepItem.parameter : null,
+          before: stepItem.action === "adjust" ? "100 %" : "Off",
+          after: stepItem.action === "adjust" ? (stepItem.value_range?.split("(")[0].trim() ?? "130 %") : (stepItem.action === "enable" ? "On" : "Off"),
+          status: "applied",
+          note: null,
+        };
+        turn.actions = [...turn.actions, act];
+        this.broadcast({ v: 1, type: "chat.actions", chat_id: m.chat_id, turn_id: turn.id, actions: turn.actions });
+        return;
+      }
+      case "voice.transcribe": {
+        const reply = () => {
+          if (!this.voice.available) {
+            socket.deliver({ v: 1, type: "voice.transcript", request_id: m.request_id, text: null, error: this.voice.reason ?? "Voice unavailable." });
+            return;
+          }
+          socket.deliver({
+            v: 1, type: "voice.transcript", request_id: m.request_id,
+            text: "solo Beat and pull Sub Bass down 3 dB", error: null,
+          });
+        };
+        this.later(this.phaseDelay ? 120 : 0, reply);
         return;
       }
       case "chat.open": {
@@ -436,8 +517,8 @@ export class FakeHub {
       case "live.use_example": {
         const example = m.name ? EXAMPLES.find((t) => t.name === m.name) : undefined;
         this.live = example
-          ? { connected: false, selected_track: example, detail: this.live.detail, example: example.name, can_write: false }
-          : { ...this.live, selected_track: this.live.connected ? this.live.selected_track : null, example: null, can_write: false };
+          ? { connected: false, selected_track: example, detail: this.live.detail, example: example.name, can_write: true }
+          : { ...this.live, selected_track: this.live.connected ? this.live.selected_track : null, example: null, can_write: this.live.connected };
         this.broadcast({ v: 1, type: "live.status", live: this.live });
         return;
       }
@@ -533,9 +614,23 @@ export class FakeHub {
     const general = !chat.summary.context.follow_selection && chat.summary.context.pinned.length === 0;
     const lower = text.toLowerCase();
     const failing = lower.includes("fail");
-    const reads = !general && /mud|low end|clash/.test(lower) ? MUD_READS : [];
-    const script: { text: string; steps: Step[] | null; listen_for: string | null; caution: string | null; warnings?: string[] } = general
+    const doMode = chat.summary.mode === "do" && !general && !failing;
+    const autoSet = new Set(this.settings.auto_actions);
+    const makeDoActions = (): Action[] => [
+      {
+        id: `act-${this.nextId++}`, kind: "solo", track: TRACKS[0], device: null, send: null, parameter: null,
+        before: "off", after: "on", status: this.live.can_write && autoSet.has("solo") ? "applied" : "proposed", note: null,
+      },
+      {
+        id: `act-${this.nextId++}`, kind: "volume", track: TRACKS[1], device: null, send: null, parameter: null,
+        before: "0.0 dB", after: "-3.0 dB", status: this.live.can_write && autoSet.has("volume") ? "applied" : "proposed", note: null,
+      },
+    ];
+    const reads = !general && !doMode && /mud|low end|clash/.test(lower) ? MUD_READS : [];
+    const script: { text: string; steps: Step[] | null; listen_for: string | null; caution: string | null; warnings?: string[]; actions?: Action[] } = general
       ? { text: GENERAL, steps: null, listen_for: null, caution: null }
+      : doMode
+        ? { text: "I'll solo Beat and pull Sub Bass down 3 dB so you can check the low end.", steps: null, listen_for: null, caution: null, actions: makeDoActions() }
       : reads.length
         ? MUD
         : /washy|too much/.test(lower)
@@ -560,13 +655,17 @@ export class FakeHub {
         if (script.steps) {
           this.broadcast({ v: 1, type: "chat.steps", chat_id: chatId, turn_id, steps: script.steps, listen_for: script.listen_for, caution: script.caution, warnings: script.warnings ?? [] });
         }
-        chat.turns.push({ id: turn_id, role: "assistant", text: script.text, created_at: at, steps: script.steps, listen_for: script.listen_for, caution: script.caution, warnings: script.warnings ?? [], error: null, usage, looked_at: reads, actions: [] });
+        const actions = script.actions ?? [];
+        if (actions.length) {
+          this.broadcast({ v: 1, type: "chat.actions", chat_id: chatId, turn_id, actions });
+        }
+        chat.turns.push({ id: turn_id, role: "assistant", text: script.text, created_at: at, steps: script.steps, listen_for: script.listen_for, caution: script.caution, warnings: script.warnings ?? [], error: null, usage, looked_at: reads, actions });
         this.records.push({ day: TODAY, kind: "chat", chat_id: chatId, usage: usage! });
       }
       this.broadcast({ v: 1, type: "chat.done", chat_id: chatId, turn_id, usage });
       chat.summary = { ...chat.summary, updated_at: new Date().toISOString() };
       if (!chat.summary.title) {
-        chat.summary.title = general ? "Plugin setup" : "Pad width";
+        chat.summary.title = general ? "Plugin setup" : doMode ? "Solo Beat & sub" : "Pad width";
         this.records.push({ day: TODAY, kind: "title", chat_id: chatId, usage: titleUsage() });
       }
       this.refreshSummary(chat);
@@ -579,7 +678,7 @@ export class FakeHub {
     };
     const tick = () => {
       if (i >= words.length) {
-        if (failing || !script.steps) return finish();
+        if (failing || (!script.steps && !script.actions?.length)) return finish();
         status("steps");
         return this.later(this.phaseDelay, finish);
       }
