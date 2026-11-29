@@ -172,4 +172,29 @@ describe("reducer", () => {
     s = reducer(s, hub(report("7d")));
     expect(s.usage?.range).toBe("7d");
   });
+
+  it("tracks Do mode actions and voice transcripts", () => {
+    let s = welcomed();
+    const act = {
+      id: "a1", kind: "solo" as const, track: track(0, "Beat"), device: null, send: null, parameter: null,
+      before: "off", after: "on", status: "proposed" as const, note: null,
+    };
+    s = reducer(s, hub({ v: 1, type: "chat.actions", chat_id: "b", turn_id: "t1", actions: [act] }));
+    expect(s.turns.b[0].actions).toEqual([act]);
+    s = reducer(s, hub({ v: 1, type: "chat.actions", chat_id: "b", turn_id: "t1", actions: [{ ...act, status: "applied" }] }));
+    expect(s.turns.b[0].actions[0].status).toBe("applied");
+
+    s = reducer(s, { type: "voice-started", requestId: "v1" });
+    expect(s.transcribing).toBe("v1");
+    s = reducer(s, hub({ v: 1, type: "voice.transcript", request_id: "v1", text: "solo Beat", error: null }));
+    expect(s.transcribing).toBeNull();
+    expect(s.transcript).toEqual({ requestId: "v1", text: "solo Beat" });
+    s = reducer(s, { type: "voice-consumed" });
+    expect(s.transcript).toBeNull();
+
+    s = reducer(s, { type: "voice-started", requestId: "v2" });
+    s = reducer(s, hub({ v: 1, type: "voice.transcript", request_id: "v2", text: null, error: "Didn't catch any speech." }));
+    expect(s.transcribing).toBeNull();
+    expect(s.notice).toBe("Didn't catch any speech.");
+  });
 });

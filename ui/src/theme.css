@@ -1525,3 +1525,254 @@ button.part-group-head:hover {
   letter-spacing: 0;
   color: var(--text-quiet);
 }
+
+/* Mode toggle (Teach / Do) */
+
+.mode-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  background: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+.mode-toggle button {
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: none;
+  background: transparent;
+  color: var(--text-quiet);
+  border-radius: 4px;
+  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mode-toggle button:hover:not(:disabled) {
+  color: var(--text);
+}
+.mode-toggle button.active {
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: inset 0 -1px 0 var(--key-shadow);
+}
+.mode-toggle button:disabled {
+  opacity: 0.45;
+}
+
+/* Do mode action cards */
+
+.actions-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.actions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.action-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.action-card.status-proposed {
+  border-color: var(--line-strong);
+}
+.action-card.status-applied {
+  border-color: color-mix(in srgb, var(--led-ok) 45%, var(--line));
+}
+.action-card.status-skipped,
+.action-card.status-undone {
+  opacity: 0.65;
+}
+.action-card.status-failed {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+}
+.action-card > .led {
+  margin-top: 5px;
+}
+.action-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.action-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.action-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.action-track {
+  color: var(--text-quiet);
+  font-size: 12px;
+}
+.action-values {
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.action-before {
+  color: var(--text-quiet);
+}
+.action-after {
+  color: var(--accent);
+  font-weight: 500;
+}
+.action-note {
+  font-size: 12px;
+  color: var(--text-quiet);
+}
+.action-card.status-failed .action-note {
+  color: var(--danger);
+}
+.action-controls,
+.actions-batch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.action-btn {
+  font: 11px var(--font-mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  padding: 4px 10px;
+  color: var(--text-body);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.action-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.action-btn.apply {
+  background: var(--led);
+  border-color: var(--led);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.action-btn.apply:hover:not(:disabled) {
+  filter: brightness(1.08);
+  color: var(--on-accent);
+}
+.action-btn:disabled {
+  opacity: 0.45;
+}
+.badge.badge-applied {
+  background: var(--led-ok);
+  color: var(--on-accent);
+}
+.badge.badge-failed {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+/* Step card footer (Why + Apply) */
+
+.step-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+.step-footer .step-why {
+  margin-top: 0;
+}
+.step-apply {
+  font: 600 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  padding: 2px 8px;
+  color: var(--text);
+}
+.step-apply:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Voice composer controls */
+
+.mic-btn {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-quiet);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.mic-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+.mic-btn:disabled {
+  opacity: 0.4;
+}
+.mic-btn.recording {
+  background: color-mix(in srgb, var(--led-bad) 20%, var(--surface));
+  border-color: var(--led-bad);
+  color: var(--led-bad);
+}
+.recording-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--text-body);
+  padding: 0 2px;
+}
+.recording-bar .link-button {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+/* Settings: auto-actions checkboxes */
+
+.auto-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 6px 10px;
+}
+.auto-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-body);
+  cursor: pointer;
+}
+.auto-check input {
+  accent-color: var(--accent);
+}
