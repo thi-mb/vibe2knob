@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from live_bridge.vendor.AbletonOSC.vibe2knob_api import display_number
+
 from .actions import StoredAction
 from .advice import Advice, Step
 from .chat import AssistantTurn, Chat, ChatEngine, ChatTitled, TurnDone, TurnError, UserTurn
@@ -253,6 +255,14 @@ def _action_matches(action: StoredAction, spec: dict) -> bool:
         "after": action.after,
     }
     for key, want in spec.items():
+        if key == "direction":
+            before = display_number(action.before or "")
+            after = display_number(action.after)
+            if not before or not after or before[1] != after[1]:
+                return False
+            if want == "increase" and after[0] > before[0] or want == "decrease" and after[0] < before[0]:
+                continue
+            return False
         got = fields.get(key)
         if isinstance(want, str):
             if not isinstance(got, str) or got.casefold() != want.casefold():

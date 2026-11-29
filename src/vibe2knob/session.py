@@ -46,6 +46,7 @@ class SessionSummary(_Open):
     live_version: str | None = None
     tempo: float | None = None
     tracks: list[TrackSummary] = Field(default_factory=list)
+    return_tracks: list[str] = Field(default_factory=list)
     arrangement: Arrangement | None = Field(
         None, description="Where clips sit in Arrangement view, when the Live link can tell."
     )
@@ -162,6 +163,9 @@ def describe_summary(summary: SessionSummary, detail: dict[int, str]) -> str:
     lines = [("Session: " + ", ".join(head) + ".") if head else "Session:"]
     if not summary.tracks:
         lines.append("  (no tracks)")
+    if summary.return_tracks:
+        slots = [f"{chr(65 + i)} = {name}" for i, name in enumerate(summary.return_tracks)]
+        lines.append("  Return tracks: " + ", ".join(slots))
     for t in summary.tracks:
         devices = ", ".join(t.devices) if t.devices else "no devices"
         line = f'  - "{t.name}" ({t.type}): {devices}'

@@ -7,6 +7,7 @@ becomes one track, in file-name order, re-indexed from 0.
 import copy
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from .curves import parameter_display, volume_display
 from .link import (ARRANGEMENT_SCHEMA_VERSION, CONNECTED, OFFLINE, SESSION_VIEW_SCHEMA_VERSION,
@@ -114,6 +115,7 @@ class FakeLive(LiveLink):
         self.live_version = live_version
         self.returns = list(returns)
         self.writable = writable
+        self._session_id = uuid4().hex
         self.writes = []
         # Send levels per track, kept apart from the track-state dicts (not in that format).
         self._sends = [[0.0] * len(self.returns) for _ in self._states]
@@ -298,3 +300,12 @@ class FakeLive(LiveLink):
 
     def check_writes(self):
         return self.status == CONNECTED and self.writable and bool(self._states)
+
+    def write_context(self):
+        self._check()
+        return {
+            "session_id": self._session_id,
+            "tracks": [[id(t), t["name"], [id(d) for d in t.get("devices", [])]]
+                       for state in self._states for t in [state["track"]]],
+            "returns": [[name, name] for name in self.returns],
+        }

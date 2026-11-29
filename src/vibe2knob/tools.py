@@ -61,6 +61,7 @@ class ToolContext:
     detail: set[int] = field(default_factory=set)
     looked: list[Look] = field(default_factory=list)
     reads_left: int = 0
+    write_context: dict | None = None
 
 
 @dataclass
@@ -468,7 +469,8 @@ def _propose_actions(payload: dict, ctx: ToolContext) -> ToolOutcome:
         if not isinstance(item, dict) or "kind" not in item:
             warnings.append("Skipped a malformed action.")
             continue
-        action = propose_action(item, ctx.live, ctx.summary, ctx.tracks, ctx.default_track)
+        action = propose_action(item, ctx.live, ctx.summary, ctx.tracks, ctx.default_track,
+                                context=ctx.write_context)
         proposed.append(action)
     if len(raw_list) > MAX_ACTIONS:
         warnings.append(f"Only the first {MAX_ACTIONS} actions were kept.")
