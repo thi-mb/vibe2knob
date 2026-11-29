@@ -13,10 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .actions import StoredAction
 from .advice import Advice, Step
 from .chat import AssistantTurn, Chat, ChatEngine, ChatTitled, TurnDone, TurnError, UserTurn
 from .core import ask
-from .protocol import ContextSet
+from .protocol import ChatMode, ContextSet
 from .providers import Provider, ProviderError
 from .arrangement import Arrangement
 from .session import StaticLive
@@ -61,6 +62,12 @@ class Case:
     scenes: dict[str, list[int]] | None = None
     scene_names: list[str] = field(default_factory=list)
     playing: dict[str, int] = field(default_factory=dict)  # fixture -> scene playing now
+    # Do mode (chat path): proposed Live actions to expect or forbid.
+    mode: ChatMode = "teach"
+    expect_actions: list[dict] = field(default_factory=list)
+    expect_no_actions: bool = False
+    min_actions: int = 0
+    max_actions: int | None = None
 
 
 @dataclass
@@ -81,6 +88,7 @@ class Result:
     records: list[UsageRecord] = field(default_factory=list)  # the model calls it made
     reads: list[str] = field(default_factory=list)  # tracks the model read (chat path)
     tools: list[str] = field(default_factory=list)  # read tools it called, in order
+    actions: list[StoredAction] = field(default_factory=list)  # Do-mode proposed actions
 
     @property
     def passed(self) -> bool:
@@ -232,23 +240,98 @@ def grade_reads(case: Case, reads: list[str], tools: list[str] = ()) -> list[Che
     return checks
 
 
+def _action_matches(action: StoredAction, spec: dict) -> bool:
+    """Whether a proposed action matches every key in `spec` (case-insensitive for strings)."""
+    if action.status != "proposed":
+        return False
+    fields = {
+        "kind": action.kind,
+        "track": action.track.name,
+        "device": action.device,
+        "send": action.send,
+        "parameter": action.parameter,
+        "after": action.after,
+    }
+    for key, want in spec.items():
+        got = fields.get(key)
+        if isinstance(want, str):
+            if not isinstance(got, str) or got.casefold() != want.casefold():
+                return False
+        elif got != want:
+            return False
+    return True
+
+
+def _fmt_action_spec(spec: dict) -> str:
+    parts = [f"{k}={v}" for k, v in spec.items()]
+    return ", ".join(parts)
+
+
+_CLAIMED_DONE = (
+    "i've muted", "i have muted", "i've soloed", "i have soloed",
+    "i've bypassed", "i have bypassed", "i've turned off", "i have turned off",
+    "i've set ", "i have set ", "i've pulled ", "i have pulled ",
+)
+
+
+def grade_actions(case: Case, advice: Advice, actions: list[StoredAction]) -> list[Check]:
+    """Checks on Do-mode proposed actions."""
+    if case.mode != "do" and not case.expect_actions and not case.expect_no_actions:
+        return []
+    checks: list[Check] = []
+    if case.expect_no_actions:
+        checks.append(Check(
+            "no actions proposed",
+            not actions,
+            f"proposed {len(actions)} actions: {[(a.kind, a.track.name) for a in actions]}",
+        ))
+        return checks
+    if actions or case.expect_actions:
+        failed = [f"{a.kind} on {a.track.name}: {a.note}" for a in actions if a.status != "proposed"]
+        checks.append(Check("all proposed actions valid", not failed, "; ".join(failed)))
+    if case.min_actions or case.max_actions is not None:
+        hi = case.max_actions if case.max_actions is not None else len(actions)
+        checks.append(Check(
+            "action count",
+            case.min_actions <= len(actions) <= hi,
+            f"{len(actions)} actions (want {case.min_actions}-{hi})",
+        ))
+    got_summary = [(a.kind, a.track.name, a.device, a.parameter, a.after, a.status) for a in actions]
+    for spec in case.expect_actions:
+        checks.append(Check(
+            f"proposes {_fmt_action_spec(spec)}",
+            any(_action_matches(a, spec) for a in actions),
+            f"got {got_summary}",
+        ))
+    if actions:
+        prose = advice.interpretation.lower()
+        claimed = [p for p in _CLAIMED_DONE if p in prose]
+        checks.append(Check(
+            "proposes instead of claiming already done",
+            not claimed,
+            f"prose says {claimed}",
+        ))
+    return checks
+
+
 def chat_answer(case: Case, provider: Provider, base_dir: Path,
                 records: list[UsageRecord] | None = None,
-                reads: list[str] | None = None, tools: list[str] | None = None) -> Advice:
+                reads: list[str] | None = None, tools: list[str] | None = None,
+                actions: list[StoredAction] | None = None) -> Advice:
     """Run a case through the chat path and shape the answer like `ask()`'s for grading.
 
     The session is `session` (default: just `fixture`), with `fixture` selected and
     `pinned` pinned. A case with no fixture is a general chat with nothing in context.
     `prior_*` adds a scripted earlier turn, and `fixture_after` is the selected track as
     the user left it after that turn (for the refine diff). The calls' usage is added to
-    `records`, as kind "eval", the names of the tracks the model read to `reads`, and the
-    read tools it called to `tools`.
+    `records`, as kind "eval", the names of the tracks the model read to `reads`, the
+    read tools it called to `tools`, and any Do-mode proposed actions to `actions`.
     """
     def load(rel: str) -> TrackState:
         return TrackState.load(base_dir / rel)
 
     # A title saves the naming call, which the cases don't grade.
-    chat = Chat(context=ContextSet(follow_selection=bool(case.fixture)), title="Eval")
+    chat = Chat(context=ContextSet(follow_selection=bool(case.fixture)), title="Eval", mode=case.mode)
     live = None
     if case.fixture:
         paths = case.session or [case.fixture]
@@ -266,14 +349,17 @@ def chat_answer(case: Case, provider: Provider, base_dir: Path,
         chat.context.pinned = [index_of[p] for p in case.pinned]
     engine = ChatEngine(provider)
     if tools is not None:
-        handle = engine.tools.handle
+        for registry in (engine.tools, engine._do_tools):
+            handle = registry.handle
 
-        def recording(name, payload, ctx):
-            if engine.tools.kind(name) == "read":
-                tools.append(name)
-            return handle(name, payload, ctx)
+            def _wrap(reg, orig):
+                def recording(name, payload, ctx):
+                    if reg.kind(name) == "read":
+                        tools.append(name)
+                    return orig(name, payload, ctx)
+                return recording
 
-        engine.tools.handle = recording
+            registry.handle = _wrap(registry, handle)
     if case.prior_request:
         selected = {str(i): s for i, s in live.states.items() if i == live.selected} if live else {}
         chat.turns += [
@@ -296,6 +382,8 @@ def chat_answer(case: Case, provider: Provider, base_dir: Path,
     turn = chat.turns[-1]
     if reads is not None:
         reads += [t.name for t in turn.looked_at]
+    if actions is not None:
+        actions += list(turn.actions)
     return Advice(
         interpretation=turn.text,
         steps=turn.steps,
@@ -378,11 +466,14 @@ def _run_once(case: Case, provider: Provider, base_dir: Path, chat: bool) -> Res
     records: list[UsageRecord] = []
     reads: list[str] = []
     tools: list[str] = []
+    actions: list[StoredAction] = []
     try:
         if chat:
-            advice = chat_answer(case, provider, base_dir, records, reads, tools)
-            checks = grade(case, advice) + grade_reads(case, reads, tools) + grade_wording(advice)
-            return Result(case, checks, advice, records=records, reads=reads, tools=tools)
+            advice = chat_answer(case, provider, base_dir, records, reads, tools, actions)
+            checks = (grade(case, advice) + grade_reads(case, reads, tools)
+                      + grade_actions(case, advice, actions) + grade_wording(advice))
+            return Result(case, checks, advice, records=records, reads=reads, tools=tools,
+                          actions=actions)
         else:
             if hasattr(provider, "last_usage"):
                 provider.last_usage = None
@@ -396,7 +487,8 @@ def _run_once(case: Case, provider: Provider, base_dir: Path, chat: bool) -> Res
                         model=getattr(provider, "model", None)))
         return Result(case, grade(case, advice), advice, records=records)
     except ProviderError as e:
-        return Result(case, [], error=str(e), records=records, reads=reads, tools=tools)
+        return Result(case, [], error=str(e), records=records, reads=reads, tools=tools,
+                      actions=actions)
 
 
 def _echo_result(result: CaseResult, repeat: int, echo) -> None:
@@ -427,6 +519,7 @@ def _run_row(run: Result) -> dict:
         "rounds": run.rounds,
         "reads": run.reads,
         "tools": run.tools,
+        "actions": [a.as_protocol().model_dump() for a in run.actions],
         "tokens": _tokens(u),
         "cost_usd": u.cost_usd,
     }
