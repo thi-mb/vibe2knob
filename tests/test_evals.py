@@ -229,3 +229,35 @@ def test_wording_check_flags_the_summary():
     for text in ("The Summary shows a reverb on the pad.", "From the context block, the pad..."):
         check = grade_wording(answer(text))[0]
         assert not check.passed and check.name == "talks about Live, not its context"
+
+
+def test_do_mode_eval_cases_run_and_grade(tmp_path):
+    from vibe2knob.evals import load_cases, run_cases
+    from vibe2knob.providers.fake import FakeProvider, Reply
+
+    cases = [c for c in load_cases(CASES) if c.id == "do-mixer-solo-and-volume"]
+    good = Reply(
+        "I'm proposing to solo Beat and bring Sub Bass down 3 dB.",
+        ((
+            "propose_actions",
+            {"actions": [
+                {"kind": "solo", "track": "Beat", "device": None, "send": None,
+                 "parameter": None, "value": "on", "delta_db": None, "raw_value": None},
+                {"kind": "volume", "track": "Sub Bass", "device": None, "send": None,
+                 "parameter": None, "value": None, "delta_db": -3.0, "raw_value": None},
+            ]},
+        ),),
+    )
+    [res] = run_cases(cases, FakeProvider([good]), CASES.parent, report_dir=tmp_path,
+                      echo=lambda *_: None, chat=True)
+    assert res.passed, [c for c in res.runs[0].checks if not c.passed]
+    assert len(res.runs[0].actions) == 2
+
+    # Claiming it already changed Live fails the honesty check
+    dishonest = Reply(
+        "I've soloed Beat and pulled Sub Bass down 3 dB for you.",
+        good.tool_calls,
+    )
+    [bad_res] = run_cases(cases, FakeProvider([dishonest]), CASES.parent, echo=lambda *_: None, chat=True)
+    failed = {c.name for c in bad_res.runs[0].checks if not c.passed}
+    assert "proposes instead of claiming already done" in failed

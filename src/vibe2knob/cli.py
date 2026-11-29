@@ -132,7 +132,10 @@ def cmd_terms(args: argparse.Namespace) -> int:
 
 def cmd_eval(args: argparse.Namespace) -> int:
     from .evals import compare, load_cases, load_report, report_rows, run_cases
+    from .store import load_dotenv
     from .usage import total
+
+    load_dotenv(Path.cwd() / ".env")
 
     if args.repeat < 1:
         print("error: --repeat must be at least 1", file=sys.stderr)
