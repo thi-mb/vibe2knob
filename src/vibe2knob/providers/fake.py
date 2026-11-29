@@ -127,5 +127,46 @@ def demo_provider(delay: float = 0.03, think: float = 1.5) -> FakeProvider:
         "Good question. This is a scripted answer from the fake model, so there are no "
         "steps this time: a prose-only answer is fine too."
     )
-    return FakeProvider([wider, chat], title="Wider without losing mono", cycle=True,
-                        delay=delay, think=think)
+    do_reply = Reply(
+        "I'll solo the selected track and pull its level down 3 dB so you can check it clearly.",
+        ((
+            "propose_actions",
+            {"actions": [
+                {"kind": "solo", "track": None, "device": None, "send": None, "parameter": None,
+                 "value": "on", "delta_db": None, "raw_value": None},
+                {"kind": "volume", "track": None, "device": None, "send": None, "parameter": None,
+                 "value": None, "delta_db": -3.0, "raw_value": None},
+            ]},
+        ),),
+    )
+
+    class _DemoProvider(FakeProvider):
+        def stream_chat(self, system, messages, tools):
+            if any(t.name == "propose_actions" for t in tools):
+                self.calls.append({"system": system, "messages": messages, "tools": tools})
+                m = re.search(r'Full detail \(selected[^)]*\):\nTrack: "([^"]+)"', messages[-1]["content"])
+                track_name = m.group(1) if m else None
+                actions = [
+                    {"kind": "solo", "track": track_name, "device": None, "send": None,
+                     "parameter": None, "value": "on", "delta_db": None, "raw_value": None},
+                    {"kind": "volume", "track": track_name, "device": None, "send": None,
+                     "parameter": None, "value": None, "delta_db": -3.0, "raw_value": None},
+                ]
+                words = re.findall(r"\s*\S+", do_reply.text)
+                if self.think:
+                    time.sleep(self.think)
+                for word in words:
+                    if self.delay:
+                        time.sleep(self.delay)
+                    yield TextDelta(word)
+                yield Phase("steps", "propose_actions")
+                if self.think:
+                    time.sleep(self.think)
+                yield ToolCall("propose_actions", {"actions": actions}, f"call_{len(self.calls)}_0")
+                yield Done({"input_tokens": 300, "output_tokens": 60, "model": self.model},
+                           "end_turn")
+                return
+            yield from super().stream_chat(system, messages, tools)
+
+    return _DemoProvider([wider, chat], title="Wider without losing mono", cycle=True,
+                         delay=delay, think=think)

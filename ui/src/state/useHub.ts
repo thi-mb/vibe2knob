@@ -3,15 +3,23 @@ import { HubClient, TOKEN_REJECTED } from "../hub/client";
 import { hubTarget } from "../hub/connect";
 import { FakeHub } from "../hub/fake";
 import type { ClientEnvelope, ContextSet, HubEnvelope } from "../protocol/types";
-import { initialState, reducer, type PanelState, type SettingsChange, type UsageRange, type View } from "./store";
+import { initialState, reducer, type ChatMode, type PanelState, type SettingsChange, type UsageRange, type View } from "./store";
 
 export interface HubActions {
   newChat(context?: ContextSet): void;
   selectChat(chatId: string): void;
   closeChat(chatId: string): void;
   setContext(chatId: string, context: ContextSet): void;
+  setMode(chatId: string | null, mode: ChatMode): void;
   /** Sends a message in the active chat, creating a chat first if there is none. */
   send(text: string): void;
+  confirmActions(chatId: string, actionIds: [string, ...string[]]): void;
+  skipActions(chatId: string, actionIds: [string, ...string[]]): void;
+  undoActions(chatId: string, actionIds: [string, ...string[]]): void;
+  applyStep(chatId: string, turnId: string, stepIndex: number): void;
+  transcribeVoice(audio: string, mime: string): void;
+  consumeTranscript(): void;
+  notify(message: string): void;
   listTracks(): void;
   updateSettings(change: SettingsChange): void;
   testSettings(): void;
@@ -35,8 +43,10 @@ export function useHub(): [PanelState, HubActions] {
   const stateRef = useRef(state);
   stateRef.current = state;
   const clientRef = useRef<HubClient | null>(null);
-  // Text typed before there was a chat to send it to, keyed by the chat.create request.
+  // Text or mode queued before there was a chat, keyed by the chat.create request.
+  const pendingCreateRef = useRef<string | null>(null);
   const queued = useRef(new Map<string, string>());
+  const queuedMode = useRef(new Map<string, ChatMode>());
 
   useEffect(() => {
     const target = hubTarget();
@@ -55,6 +65,19 @@ export function useHub(): [PanelState, HubActions] {
     const offHandlers: Array<() => void> = [];
     const route = (m: HubEnvelope) => {
       dispatch({ type: "hub", message: m });
+      if (m.type === "chat.changed" && m.request_id && m.request_id === pendingCreateRef.current) {
+        pendingCreateRef.current = null;
+      }
+      if (m.type === "error" && m.request_id && m.request_id === pendingCreateRef.current) {
+        pendingCreateRef.current = null;
+        queuedMode.current.delete(m.request_id);
+        queued.current.delete(m.request_id);
+      }
+      if (m.type === "chat.changed" && m.request_id && queuedMode.current.has(m.request_id)) {
+        const mode = queuedMode.current.get(m.request_id)!;
+        queuedMode.current.delete(m.request_id);
+        trySend(client, { type: "chat.set_mode", chat_id: m.chat.id, mode });
+      }
       if (m.type === "chat.changed" && m.request_id && queued.current.has(m.request_id)) {
         const text = queued.current.get(m.request_id)!;
         queued.current.delete(m.request_id);
@@ -64,8 +87,8 @@ export function useHub(): [PanelState, HubActions] {
     };
     const types: HubEnvelope["type"][] = [
       "welcome", "live.status", "tracks", "chat.changed", "chat.closed", "chat.history",
-      "chat.status", "chat.looked", "chat.delta", "chat.steps", "chat.done", "settings", "usage.report",
-      "usage.budget", "error",
+      "chat.status", "chat.looked", "chat.delta", "chat.steps", "chat.actions", "chat.done",
+      "voice.transcript", "settings", "usage.report", "usage.budget", "error",
     ];
     for (const t of types) offHandlers.push(client.on(t, route));
     offHandlers.push(
@@ -131,6 +154,25 @@ export function useHub(): [PanelState, HubActions] {
       setContext(chatId, context) {
         trySend(client(), { type: "chat.update", chat_id: chatId, context });
       },
+      setMode(chatId, mode) {
+        const c = client();
+        if (!c) return;
+        if (chatId) {
+          trySend(c, { type: "chat.set_mode", chat_id: chatId, mode });
+          return;
+        }
+        const pending = pendingCreateRef.current;
+        if (pending) {
+          queuedMode.current.set(pending, mode);
+          return;
+        }
+        const id = trySend(c, { type: "chat.create", context: { follow_selection: true, pinned: [] } });
+        if (id) {
+          pendingCreateRef.current = id;
+          queuedMode.current.set(id, mode);
+          dispatch({ type: "creating-chat", requestId: id });
+        }
+      },
       send(text) {
         const c = client();
         const chatId = stateRef.current.activeChatId;
@@ -140,11 +182,45 @@ export function useHub(): [PanelState, HubActions] {
           if (id) dispatch({ type: "user-sent", chatId, requestId: id, text, at: new Date().toISOString() });
           return;
         }
+        const pending = pendingCreateRef.current;
+        if (pending) {
+          queued.current.set(pending, text);
+          return;
+        }
         const id = trySend(c, { type: "chat.create", context: { follow_selection: true, pinned: [] } });
         if (id) {
+          pendingCreateRef.current = id;
           queued.current.set(id, text);
           dispatch({ type: "creating-chat", requestId: id });
         }
+      },
+      confirmActions(chatId, actionIds) {
+        trySend(client(), { type: "action.confirm", chat_id: chatId, action_ids: actionIds });
+      },
+      skipActions(chatId, actionIds) {
+        trySend(client(), { type: "action.skip", chat_id: chatId, action_ids: actionIds });
+      },
+      undoActions(chatId, actionIds) {
+        trySend(client(), { type: "action.undo", chat_id: chatId, action_ids: actionIds });
+      },
+      applyStep(chatId, turnId, stepIndex) {
+        trySend(client(), { type: "step.apply", chat_id: chatId, turn_id: turnId, step_index: stepIndex });
+      },
+      transcribeVoice(audio, mime) {
+        const c = client();
+        if (!c?.connected) {
+          dispatch({ type: "notice", message: "The hub isn't connected, so speech couldn't be transcribed." });
+          return;
+        }
+        const request_id = `voice-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const sent = trySend(c, { type: "voice.transcribe", request_id, audio, mime });
+        if (sent) dispatch({ type: "voice-started", requestId: request_id });
+      },
+      consumeTranscript() {
+        dispatch({ type: "voice-consumed" });
+      },
+      notify(message) {
+        dispatch({ type: "notice", message });
       },
       listTracks() {
         trySend(client(), { type: "tracks.list" });

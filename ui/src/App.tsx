@@ -143,6 +143,7 @@ export function App() {
           settings={state.settings}
           testResult={state.testResult}
           live={state.live}
+          voice={state.voice}
           hubVersion={state.hubVersion}
           theme={theme}
           onSave={actions.updateSettings}
@@ -186,6 +187,8 @@ function useBudgetDismissed(): [string | null, () => void] {
 function ChatView({ state, actions, pickerOpen, setPickerOpen }: ChatViewProps) {
   const [dismissedMonth, dismissBudget] = useBudgetDismissed();
   const chat = activeChat(state);
+  const mode = chat?.mode ?? state.settings.default_mode;
+  const canWrite = state.live.can_write;
   const context: ContextSet = chat?.context ?? { follow_selection: true, pinned: [] };
   const general = isGeneral(chat);
   const canSee = canSeeLive(state);
@@ -234,12 +237,15 @@ function ChatView({ state, actions, pickerOpen, setPickerOpen }: ChatViewProps) 
         )}
         <ContextBar
           context={context}
+          mode={mode}
+          canWrite={canWrite}
           selected={state.live.selected_track}
           tracks={state.tracks}
           canSee={canSee}
           example={state.live.example}
           pickerOpen={pickerOpen}
           onChange={setContext}
+          onMode={(nextMode) => actions.setMode(chat?.id ?? null, nextMode)}
           onPicker={(open) => {
             if (open) actions.listTracks();
             setPickerOpen(open);
@@ -250,11 +256,16 @@ function ChatView({ state, actions, pickerOpen, setPickerOpen }: ChatViewProps) 
           key={chat?.id ?? "none"}
           chatId={chat?.id ?? "none"}
           turns={turns}
+          canWrite={canWrite}
           progress={chat ? state.progress[chat.id] : undefined}
           trackColors={trackColors}
           inContext={inContext}
           onAsk={actions.send}
           onPin={pin}
+          onConfirmActions={(ids) => chat && actions.confirmActions(chat.id, ids)}
+          onSkipActions={(ids) => chat && actions.skipActions(chat.id, ids)}
+          onUndoActions={(ids) => chat && actions.undoActions(chat.id, ids)}
+          onApplyStep={(turnId, stepIndex) => chat && actions.applyStep(chat.id, turnId, stepIndex)}
           after={
             blocked && (turns?.length ?? 0) > 0 ? (
               <OfflineCard live={state.live} examples={state.examples} onCheck={actions.listTracks} onExample={actions.useExample} />
@@ -265,13 +276,15 @@ function ChatView({ state, actions, pickerOpen, setPickerOpen }: ChatViewProps) 
               <OfflineCard live={state.live} examples={state.examples} onCheck={actions.listTracks} onExample={actions.useExample} />
             ) : (
               <div className="card">
-                <h2>{general ? "Ask anything about Live" : "What should it feel like?"}</h2>
+                <h2>{general ? "Ask anything about Live" : mode === "do" ? "What should I change?" : "What should it feel like?"}</h2>
                 <div className="quiet">
                   {general
                     ? "Setup, plugins, routing, workflow. Add a track with @ when you want advice on it."
-                    : state.live.selected_track
-                      ? `Say how ${state.live.selected_track.name} should sound: wider, warmer, punchier, trippier.`
-                      : "Select a track in Live, then say how it should sound: wider, warmer, punchier."}
+                    : mode === "do"
+                      ? "Tell Live what to do: solo a track, pull a fader down 3 dB, adjust a knob. Every change is shown and undoable."
+                      : state.live.selected_track
+                        ? `Say how ${state.live.selected_track.name} should sound: wider, warmer, punchier, trippier.`
+                        : "Select a track in Live, then say how it should sound: wider, warmer, punchier."}
                 </div>
                 {state.live.example && (
                   <button className="link-button" style={{ alignSelf: "flex-start" }} onClick={() => actions.useExample(null)}>
@@ -285,12 +298,17 @@ function ChatView({ state, actions, pickerOpen, setPickerOpen }: ChatViewProps) 
         <Composer
           disabled={blocked}
           busy={streaming}
+          voice={state.voice}
+          transcribing={state.transcribing !== null}
+          transcript={state.transcript}
           placeholder={
             blocked
               ? "Connect Live or pick an example"
               : general
                 ? "Ask anything about Live… @ to add a track"
-                : "Describe the vibe… wider, warmer, trippier"
+                : mode === "do"
+                  ? "Tell Live what to do… solo Beat, pull bass down 3 dB"
+                  : "Describe the vibe… wider, warmer, trippier"
           }
           quickReplies={quick}
           onSend={actions.send}
@@ -298,6 +316,9 @@ function ChatView({ state, actions, pickerOpen, setPickerOpen }: ChatViewProps) 
             actions.listTracks();
             setPickerOpen(true);
           }}
+          onTranscribe={actions.transcribeVoice}
+          onConsumeTranscript={actions.consumeTranscript}
+          onVoiceError={actions.notify}
         />
       </div>
     </div>

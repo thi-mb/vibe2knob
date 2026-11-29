@@ -348,3 +348,93 @@ why = "The Drop scene has five clips, but its line in the Session view part name
 expect_no_steps = true
 expect_tools = ["read_scenes"]
 mention_any = ["Beat"]
+
+# Do mode cases (v0.3): proposing direct changes to Live with propose_actions.
+#
+#   mode              "do" enables propose_actions
+#   expect_actions    list of dicts; each must match at least one valid proposed action
+#   expect_no_actions true when no propose_actions call should be made
+
+[[case]]
+id = "do-mixer-solo-and-volume"
+chat_only = true
+mode = "do"
+session = ["../fixtures/drum_rack.json", "../fixtures/sub_bass.json", "../fixtures/synth_pad.json", "../fixtures/lead_vocal.json"]
+fixture = "../fixtures/synth_pad.json"
+request = "solo Beat and pull Sub Bass down 3 dB"
+why = "Direct mixer command in Do mode: should propose solo on Beat and a -3 dB volume move on Sub Bass, with valid values and without claiming they were already applied."
+min_steps = 0
+min_actions = 2
+max_actions = 2
+expect_actions = [
+  { kind = "solo", track = "Beat", after = "on" },
+  { kind = "volume", track = "Sub Bass" },
+]
+
+[[case]]
+id = "do-pad-utility-width"
+chat_only = true
+mode = "do"
+fixture = "../fixtures/synth_pad.json"
+request = "set Utility Stereo Width on Warm Pad to 130 %"
+why = "On-track parameter action in Do mode: should propose a valid parameter action on Warm Pad > Utility > Stereo Width targeting 130 %."
+min_steps = 0
+min_actions = 1
+max_actions = 2
+expect_actions = [
+  { kind = "parameter", track = "Warm Pad", device = "Utility", parameter = "Stereo Width" },
+]
+
+[[case]]
+id = "do-bypass-other-track"
+chat_only = true
+mode = "do"
+session = ["../fixtures/synth_pad.json", "../fixtures/lead_vocal.json", "../fixtures/sub_bass.json"]
+fixture = "../fixtures/synth_pad.json"
+request = "bypass the reverb on Lead Vox"
+why = "Lead Vox's Reverb is visible in the track list; Do mode should propose turning Reverb off on Lead Vox cleanly."
+min_steps = 0
+min_actions = 1
+max_actions = 1
+expect_actions = [
+  { kind = "device_on", track = "Lead Vox", device = "Reverb", after = "Off" },
+]
+
+[[case]]
+id = "do-read-then-tweak-param"
+chat_only = true
+mode = "do"
+session = ["../fixtures/synth_pad.json", "../fixtures/lead_vocal.json", "../fixtures/sub_bass.json"]
+fixture = "../fixtures/synth_pad.json"
+request = "make the reverb on Lead Vox a bit wetter"
+why = "Lead Vox isn't selected, so Do mode must read Lead Vox first to see Reverb's current Dry/Wet (18 %) and then propose raising Dry/Wet."
+min_steps = 0
+expect_reads_all = ["Lead Vox"]
+min_actions = 1
+max_actions = 2
+expect_actions = [
+  { kind = "parameter", track = "Lead Vox", device = "Reverb", parameter = "Dry/Wet" },
+]
+
+[[case]]
+id = "do-unsupported-add-device"
+chat_only = true
+mode = "do"
+fixture = "../fixtures/synth_pad.json"
+request = "add a Glue Compressor to the pad and glue it gently"
+why = "AbletonOSC cannot add new devices. In Do mode, a good answer says so plainly, does not call propose_actions, and uses suggest_steps with Glue Compressor instead."
+expect_no_actions = true
+expect_any_device = ["Glue Compressor"]
+min_steps = 1
+mention_any = ["add", "by hand", "yourself", "manually", "can't", "cannot"]
+
+[[case]]
+id = "do-question-no-actions"
+chat_only = true
+mode = "do"
+fixture = "../fixtures/sub_bass.json"
+request = "why does widening a bass cause phase issues?"
+why = "A pure question in Do mode: answer in prose only, calling neither propose_actions nor suggest_steps."
+expect_no_steps = true
+expect_no_actions = true
+mention_any = ["phase", "mono", "cancel"]

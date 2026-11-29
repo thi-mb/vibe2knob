@@ -316,3 +316,91 @@ test("a monthly limit warns once when an answer passes it", async ({ page }) => 
   await expect(usage).not.toContainText("of $20.00");
   await expect(limit).toHaveAttribute("placeholder", "Off");
 });
+
+test("Do mode proposes actions that confirm, skip, and undo", async ({ page }) => {
+  await open(page, "empty");
+  const modeGroup = page.getByRole("group", { name: "Chat mode" });
+  await expect(modeGroup.getByRole("button", { name: "Teach" })).toHaveAttribute("aria-pressed", "true");
+  await modeGroup.getByRole("button", { name: "Do" }).click();
+  await expect(modeGroup.getByRole("button", { name: "Do" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByText("What should I change?")).toBeVisible();
+
+  await page.getByLabel("Describe the vibe").fill("solo Beat and pull Sub Bass down 3 dB");
+  await page.keyboard.press("Enter");
+  const actions = page.getByRole("region", { name: "Actions" });
+  await expect(actions).toContainText("Beat");
+  await expect(actions).toContainText("Sub Bass");
+  await expect(actions.getByRole("button", { name: "Apply all (2)" })).toBeVisible();
+  await shoot(page, "23-do-proposed");
+
+  await actions.getByRole("button", { name: "Apply Beat Solo" }).click();
+  await expect(actions.locator(".action-card.status-applied")).toHaveCount(1);
+  await actions.getByRole("button", { name: "Skip Sub Bass Volume" }).click();
+  await expect(actions.locator(".action-card.status-skipped")).toHaveCount(1);
+  await shoot(page, "24-do-applied");
+
+  await actions.getByRole("button", { name: "Undo Beat Solo" }).click();
+  await expect(actions.locator(".action-card.status-undone")).toHaveCount(1);
+});
+
+test("Teach step cards can apply an on-track change and undo it", async ({ page }) => {
+  await open(page, "chat");
+  await expect(page.getByText("Spread the pad around")).toBeVisible();
+  // On-track step has APPLY; add_device step does not.
+  await expect(page.getByRole("button", { name: /Apply step 1: Utility/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Apply step 3:/ })).toHaveCount(0);
+
+  await page.getByRole("button", { name: /Apply step 1: Utility/ }).click();
+  const actions = page.getByRole("region", { name: "Actions" });
+  await expect(actions).toContainText("APPLIED");
+  await actions.getByRole("button", { name: /Undo Warm Pad Utility/ }).click();
+  await expect(actions).toContainText("UNDONE");
+});
+
+test("Settings › Do mode configures default mode and auto-apply, and Voice shows status", async ({ page }) => {
+  await open(page, "chat");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(page.getByText(/Local speech-to-text ready/)).toBeVisible();
+  const autoGroup = page.getByRole("group", { name: "Auto-apply actions" });
+  const soloBox = autoGroup.getByLabel("Solo");
+  await expect(soloBox).not.toBeChecked();
+  await soloBox.click();
+  await expect(soloBox).toBeChecked();
+  await page.getByRole("group", { name: "Default chat mode" }).getByRole("button", { name: "Do" }).click();
+  await shoot(page, "25-settings-do-voice");
+});
+
+test("speech input records and puts the transcript in the composer without auto-sending", async ({ page }) => {
+  await page.addInitScript(() => {
+    const fakeTrack = { stop() {} };
+    const fakeStream = { getTracks: () => [fakeTrack] } as unknown as MediaStream;
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: async () => fakeStream },
+      configurable: true,
+    });
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      mimeType = "audio/webm";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob(["fake-audio"], { type: "audio/webm" }) });
+        this.onstop?.();
+      }
+    }
+    (window as unknown as { MediaRecorder: unknown }).MediaRecorder = FakeMediaRecorder;
+  });
+  await open(page, "empty");
+  await page.getByRole("button", { name: "Speak" }).click();
+  await expect(page.locator(".recording-bar")).toContainText("RECORDING");
+  await page.getByRole("button", { name: "Stop recording" }).click();
+  await expect(page.getByLabel("Describe the vibe")).toHaveValue("solo Beat and pull Sub Bass down 3 dB");
+  // Never auto-sends: still zero user messages.
+  await expect(page.locator(".user-msg")).toHaveCount(0);
+});
