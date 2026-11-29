@@ -21,6 +21,7 @@ from typing import Callable, Literal
 
 from pydantic import ValidationError
 
+from .actions import MAX_ACTIONS, StoredAction, propose_action
 from .advice import SUGGEST_STEPS_SCHEMA, SuggestedSteps
 from .arrangement import Timeline, describe_range, find_locator
 from .core import check_steps
@@ -64,10 +65,11 @@ class ToolContext:
 
 @dataclass
 class ToolOutcome:
-    """What handling a call produced. `steps` is set by suggest_steps; `result` is the text a
-    read tool sends back to the model."""
+    """What handling a call produced. `steps` is set by suggest_steps; `actions` by
+    propose_actions; `result` is the text a read tool sends back to the model."""
 
     steps: SuggestedSteps | None = None
+    actions: list[StoredAction] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     result: str | None = None
 
@@ -417,5 +419,82 @@ READ_SCENES = Tool(
 )
 
 
+PROPOSE_ACTIONS_SCHEMA: dict = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["actions"],
+    "properties": {
+        "actions": {
+            "type": "array",
+            "maxItems": MAX_ACTIONS,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "track", "device", "send", "parameter", "value", "delta_db",
+                             "raw_value"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["mute", "solo", "volume", "pan", "send", "device_on", "parameter"],
+                    },
+                    "track": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                              "description": "Track name exactly as in the session; null for the only track."},
+                    "device": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                               "description": "Top-level device name for device_on and parameter, else null."},
+                    "send": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                             "description": 'Return/send name for send, e.g. "A" or "A-Reverb", else null.'},
+                    "parameter": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                                  "description": "Parameter name as labelled in Live for parameter, else null."},
+                    "value": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                              "description": 'Target value: "on"/"off" (required for mute, solo, device_on), "-6 dB", "25L", "C", "130 %", "120 Hz"; null when using delta_db or raw_value.'},
+                    "delta_db": {"anyOf": [{"type": "number"}, {"type": "null"}],
+                                 "description": "Relative dB change for volume or send (e.g. -3 for 3 dB quieter), else null."},
+                    "raw_value": {"anyOf": [{"type": "number"}, {"type": "null"}],
+                                  "description": "Optional raw value (e.g. 0..1 for parameter/volume/send, -1..1 for pan, 0/1 for mute/solo/device_on), else null."},
+                },
+            },
+        },
+    },
+}
+
+
+def _propose_actions(payload: dict, ctx: ToolContext) -> ToolOutcome:
+    raw_list = payload.get("actions")
+    if not isinstance(raw_list, list) or not raw_list:
+        return ToolOutcome(warnings=["The model proposed an empty action list."])
+    proposed: list[StoredAction] = []
+    warnings: list[str] = []
+    for item in raw_list[:MAX_ACTIONS]:
+        if not isinstance(item, dict) or "kind" not in item:
+            warnings.append("Skipped a malformed action.")
+            continue
+        action = propose_action(item, ctx.live, ctx.summary, ctx.tracks, ctx.default_track)
+        proposed.append(action)
+    if len(raw_list) > MAX_ACTIONS:
+        warnings.append(f"Only the first {MAX_ACTIONS} actions were kept.")
+    return ToolOutcome(actions=proposed, warnings=warnings, result="Proposed to the user.")
+
+
+PROPOSE_ACTIONS = Tool(
+    ToolSpec(
+        name="propose_actions",
+        description=(
+            "Propose concrete changes to apply directly in Live (Do mode): mute, solo, volume, "
+            "pan, send, turning a top-level device on/off, or setting a parameter on a top-level "
+            "device. Call it once after your prose. Every action is shown to the user to confirm "
+            "(or undo if auto-applied). Cannot add/remove/reorder devices or edit devices inside "
+            "racks—use suggest_steps for those."
+        ),
+        input_schema=PROPOSE_ACTIONS_SCHEMA,
+    ),
+    _propose_actions,
+    kind="action",
+)
+
+
 def default_tools() -> ToolRegistry:
     return ToolRegistry([SUGGEST_STEPS, READ_TRACK, READ_ARRANGEMENT, READ_SCENES])
+
+
+def do_tools() -> ToolRegistry:
+    return ToolRegistry([PROPOSE_ACTIONS, SUGGEST_STEPS, READ_TRACK, READ_ARRANGEMENT, READ_SCENES])

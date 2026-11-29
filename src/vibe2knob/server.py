@@ -196,7 +196,10 @@ class HubThread:
         import uvicorn
 
         self.server = uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+            uvicorn.Config(
+                app, host="127.0.0.1", port=port, log_level="warning",
+                ws_max_size=24 * 1024 * 1024,
+            )
         )
         self.thread = threading.Thread(target=self._serve, name="vibe2knob-hub", daemon=True)
 
@@ -232,6 +235,7 @@ def run_panel(port: int = DEFAULT_PORT, *, fake_live: bool = False, fake_model: 
     from live_bridge import FakeLive, LiveBridge
 
     from .providers.fake import demo_provider
+    from .voice import FakeTranscriber
 
     if window:
         try:
@@ -261,6 +265,7 @@ def run_panel(port: int = DEFAULT_PORT, *, fake_live: bool = False, fake_model: 
     if fake_model:
         demo = demo_provider()
         kwargs["make_provider"] = lambda settings, key: demo
+        kwargs["transcriber"] = FakeTranscriber()
     hub = Hub(store, live, examples=_examples(), make_example=lambda s: FakeLive([s]), **kwargs)
     access = Access.local(port, token, dev)
     url = f"http://127.0.0.1:{port}/?token={access.token}"
@@ -277,6 +282,9 @@ def run_panel(port: int = DEFAULT_PORT, *, fake_live: bool = False, fake_model: 
 
     app = create_app(hub, access, find_ui(), on_ready=ready)
     if not window:
-        uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+        uvicorn.run(
+            app, host="127.0.0.1", port=port, log_level="warning",
+            ws_max_size=24 * 1024 * 1024,
+        )
         return 0
     return panel_window.run(HubThread(app, port), ui_url, store)

@@ -107,11 +107,18 @@ class FakeAbletonOSC:
             return [t, *self._track_prop(self.states[t]["track"], address.removeprefix("/live/track/get/"))]
         if address.startswith("/live/device/get/"):
             t, d = args[0], args[1]
-            device = self.states[t]["track"]["devices"][d]
+            devices = self.states[t]["track"]["devices"]
+            if not 0 <= d < len(devices):
+                return None
+            device = devices[d]
             prop = address.removeprefix("/live/device/get/")
             if prop == "parameter/value_string":
+                if not 0 <= args[2] < len(device["parameters"]):
+                    return None
                 return [t, d, args[2], device["parameters"][args[2]]["display"] or ""]
             if prop == "parameter/value":
+                if not 0 <= args[2] < len(device["parameters"]):
+                    return None
                 return [t, d, args[2], float(device["parameters"][args[2]]["value"])]
             if prop in ("name", "class_name"):
                 return [t, d, device[prop]]
@@ -139,7 +146,13 @@ class FakeAbletonOSC:
             track.setdefault("mixer", {})[prop] = bool(value) if prop in ("mute", "solo") else value
         elif address == "/live/device/set/parameter/value":
             t, d, p, value = args
-            param = self.states[t]["track"]["devices"][d]["parameters"][p]
+            devices = self.states[t]["track"]["devices"]
+            if not 0 <= d < len(devices):
+                return
+            params = devices[d]["parameters"]
+            if not 0 <= p < len(params):
+                return
+            param = params[p]
             if param["min"] <= value <= param["max"]:
                 param["value"] = value
                 param["display"] = f"{value:.2f}"

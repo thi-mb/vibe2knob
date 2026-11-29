@@ -24,6 +24,25 @@ def test_chats_round_trip_and_close(store):
     assert (store.closed_dir / f"{a.id}.json").exists()
 
 
+def test_v02_chat_file_loads_with_teach_defaults(store):
+    store.chats_dir.mkdir(parents=True)
+    path = store.chats_dir / "oldchat1.json"
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "id": "oldchat1",
+        "title": "Legacy pad",
+        "context": {"follow_selection": True, "pinned": []},
+        "turns": [
+            {"role": "user", "id": "u1", "text": "wider"},
+            {"role": "assistant", "id": "t1", "text": "Use Utility."},
+        ],
+    }))
+    chats, problems = store.load_chats()
+    assert problems == [] and len(chats) == 1
+    assert chats[0].mode == "teach"
+    assert chats[0].turns[1].actions == []
+
+
 def test_unreadable_chats_are_skipped_and_kept(store):
     store.chats_dir.mkdir(parents=True)
     newer = store.chats_dir / "abc.json"

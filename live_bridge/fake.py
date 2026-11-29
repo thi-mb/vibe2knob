@@ -225,6 +225,17 @@ class FakeLive(LiveLink):
         value = self._set_mixer(track_index, "panning", check_range("Pan", value, -1.0, 1.0))
         return {"value": value, "display": pan_display(value)}
 
+    def get_send(self, track_index, send_index):
+        self._check()
+        if not 0 <= track_index < len(self._states):
+            raise LiveError(f"No track {track_index}.")
+        sends = self._sends[track_index]
+        if not 0 <= send_index < len(sends):
+            raise LiveError(f"No send {send_index} on track {track_index}. "
+                            "Does the set have that return track?")
+        value = sends[send_index]
+        return {"value": value, "display": volume_display(value, send=True)}
+
     def set_send(self, track_index, send_index, value):
         value = check_range("Send", value, 0.0, 1.0)
         self._track(track_index)
@@ -241,10 +252,14 @@ class FakeLive(LiveLink):
         if not 0 <= device_index < len(devices):
             raise LiveError(f"No device {device_index} on track {track_index}.")
         parameters = devices[device_index]["parameters"]
-        if not 0 <= parameter_index < len(parameters):
+        param = next((p for p in parameters if p.get("index") == parameter_index), None)
+        if param is None and all(p.get("index") is None for p in parameters):
+            if 0 <= parameter_index < len(parameters):
+                param = parameters[parameter_index]
+        if param is None:
             raise LiveError(f"No parameter {parameter_index} on device {device_index} of "
                             f"track {track_index}.")
-        return devices[device_index], parameters[parameter_index]
+        return devices[device_index], param
 
     def set_device_on(self, track_index, device_index, on):
         return self.set_parameter(track_index, device_index, 0, 1.0 if on else 0.0)

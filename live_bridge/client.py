@@ -516,6 +516,13 @@ class LiveBridge(LiveLink):
         got = self._set_track("panning", track_index, value, value)
         return {"value": got, "display": pan_display(got)}
 
+    def get_send(self, track_index, send_index):
+        t, s = track_index, send_index
+        reply = self._request(_GET_SEND, [t, s])
+        if not reply:
+            raise LiveError(f"No send {s} on track {t}. Does the set have that return track?")
+        return {"value": reply[0], "display": volume_display(reply[0], send=True)}
+
     def set_send(self, track_index, send_index, value):
         value = check_range("Send", value, 0.0, 1.0)
         t, s = track_index, send_index

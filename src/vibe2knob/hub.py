@@ -25,13 +25,18 @@ from typing import Callable
 from pydantic import BaseModel, ValidationError
 
 from . import __version__, pricing
+from .actions import action_from_step, apply_action, skip_action, undo_action
 from .chat import (
-    AssistantTurn, Chat, ChatEngine, ChatTitled, TurnDone, TurnError, TurnLooked, TurnStatus, TurnSteps,
-    TurnText,
+    AssistantTurn, Chat, ChatEngine, ChatTitled, TurnActions, TurnDone, TurnError, TurnLooked,
+    TurnStatus, TurnSteps, TurnText,
 )
 from .knowledge import Term, load_terms
 from .protocol import (
     PROTOCOL_VERSION,
+    ActionConfirm,
+    ActionSkip,
+    ActionUndo,
+    ChatActions,
     ChatChanged,
     ChatClose,
     ChatClosed,
@@ -39,6 +44,7 @@ from .protocol import (
     ChatDelta,
     ChatDone,
     ChatSend,
+    ChatSetMode,
     ChatHistory,
     ChatOpen,
     ChatLooked,
@@ -56,19 +62,24 @@ from .protocol import (
     SettingsChanged,
     SettingsTest,
     SettingsUpdate,
+    StepApply,
     TrackRef,
     Tracks,
     TracksList,
     UsageBudget,
     UsageGet,
+    VoiceTranscribe,
+    VoiceTranscript,
     Welcome,
     parse_client,
 )
 from .providers import Provider, ProviderError, get_provider
 from .providers.claude import DEFAULT_MODEL, ClaudeProvider
 from .providers.ollama import DEFAULT_MODEL as OLLAMA_DEFAULT_MODEL
+from .session import as_summary
 from .store import StoredSettings, Store
 from .usage import UsageRecord, backfill, month_cost, report, total
+from .voice import Transcriber, VoiceError, default_transcriber
 
 log = logging.getLogger("vibe2knob.hub")
 
@@ -114,7 +125,8 @@ class Connection:
 class Hub:
     def __init__(self, store: Store, live=None, *, make_provider: ProviderFactory = make_provider,
                  examples: list[dict] | None = None, make_example: ExampleFactory | None = None,
-                 terms: list[Term] | None = None, workers: int = 4):
+                 terms: list[Term] | None = None, transcriber: Transcriber | None = None,
+                 workers: int = 4):
         """`live` is a live_bridge LiveLink (LiveBridge or FakeLive), or None for no Live.
 
         `examples` are track-state dicts the user can try while Live is offline;
@@ -128,6 +140,7 @@ class Hub:
         self.example_live = None
         self.make_provider = make_provider
         self.terms = terms if terms is not None else load_terms()
+        self.transcriber = transcriber if transcriber is not None else default_transcriber()
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hub-work")
         self.connections: set[Connection] = set()
         self.chats: dict[str, Chat] = {}
@@ -142,6 +155,10 @@ class Hub:
             log.warning(problem)
         self.chats = {c.id: c for c in chats}
         self._usage_lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._chat_locks: dict[str, asyncio.Lock] = {}
+        self._voice_sem: asyncio.Semaphore | None = None
+        self._can_write_cache: tuple[int, bool] | None = None  # (id(link), can_write) while connected
         self.windows: dict[str, int] = {}  # context windows the providers reported, by model
         self.usage_records = self._load_usage(chats)
         self.chat_usage: dict[str, list[UsageRecord]] = defaultdict(list)
@@ -209,6 +226,7 @@ class Hub:
     async def start(self) -> None:
         """Attach to the running loop and start watching Live."""
         self.loop = asyncio.get_running_loop()
+        self._voice_sem = asyncio.Semaphore(1)
         if self.live is not None:
             self._unsubscribe = [
                 self.live.subscribe_status(lambda *_: self._live_changed()),
@@ -291,28 +309,45 @@ class Hub:
             settings=await self._run(self.settings_view),
             examples=[_track_ref({**e["track"], "index": i}, e["track"].get("devices", []))
                       for i, e in enumerate(self.examples.values())],
+            voice=await self._run(self.transcriber.status),
         ))
         budget = await self._run(self.budget)
         if budget is not None:
             conn.send(budget)
 
+    def _chat_lock(self, chat_id: str) -> asyncio.Lock:
+        lock = self._chat_locks.get(chat_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._chat_locks[chat_id] = lock
+        return lock
+
     async def _on_ChatCreate(self, conn: Connection, m: ChatCreate) -> None:
-        chat = Chat(context=m.context)
-        await self._run(self.store.save_chat, chat)
+        chat = Chat(context=m.context, mode=self.settings.default_mode)
+        await self._run(self._save_chat, chat)
         self.chats[chat.id] = chat
         self.broadcast(ChatChanged(request_id=m.request_id, chat=self.summary(chat)))
 
+    async def _on_ChatSetMode(self, conn: Connection, m: ChatSetMode) -> None:
+        async with self._chat_lock(m.chat_id):
+            chat = self._chat(conn, m.chat_id, m.request_id)
+            if chat is None:
+                return
+            chat.mode = m.mode
+            await self._run(self._save_chat, chat)
+            self.broadcast(ChatChanged(request_id=m.request_id, chat=self.summary(chat)))
+
     async def _on_ChatUpdate(self, conn: Connection, m: ChatUpdate) -> None:
-        chat = self._chat(conn, m.chat_id, m.request_id)
-        if chat is None:
-            return
-        if m.title is not None:
-            chat.title = m.title.strip()[:60] or None
-        if m.context is not None:
-            chat.context = m.context
-        if chat.id not in self.busy:  # a running turn saves the chat when it ends
-            await self._run(self.store.save_chat, chat)
-        self.broadcast(ChatChanged(request_id=m.request_id, chat=self.summary(chat)))
+        async with self._chat_lock(m.chat_id):
+            chat = self._chat(conn, m.chat_id, m.request_id)
+            if chat is None:
+                return
+            if m.title is not None:
+                chat.title = m.title.strip()[:60] or None
+            if m.context is not None:
+                chat.context = m.context
+            await self._run(self._save_chat, chat)
+            self.broadcast(ChatChanged(request_id=m.request_id, chat=self.summary(chat)))
 
     async def _on_ChatOpen(self, conn: Connection, m: ChatOpen) -> None:
         chat = self._chat(conn, m.chat_id, m.request_id)
@@ -322,15 +357,17 @@ class Hub:
         conn.send(ChatHistory(request_id=m.request_id, chat_id=chat.id, turns=turns))
 
     async def _on_ChatClose(self, conn: Connection, m: ChatClose) -> None:
-        if self._chat(conn, m.chat_id, m.request_id) is None:
-            return
-        if m.chat_id in self.busy:
-            conn.send(ErrorMessage(request_id=m.request_id, code="bad_request",
-                                   message="That chat is still answering."))
-            return
-        del self.chats[m.chat_id]
-        await self._run(self.store.close_chat, m.chat_id)
-        self.broadcast(ChatClosed(request_id=m.request_id, chat_id=m.chat_id))
+        async with self._chat_lock(m.chat_id):
+            if self._chat(conn, m.chat_id, m.request_id) is None:
+                return
+            if m.chat_id in self.busy:
+                conn.send(ErrorMessage(request_id=m.request_id, code="bad_request",
+                                       message="That chat is still answering."))
+                return
+            del self.chats[m.chat_id]
+            await self._run(self.store.close_chat, m.chat_id)
+            self._chat_locks.pop(m.chat_id, None)
+            self.broadcast(ChatClosed(request_id=m.request_id, chat_id=m.chat_id))
 
     async def _on_ChatSend(self, conn: Connection, m: ChatSend) -> None:
         chat = self._chat(conn, m.chat_id, m.request_id)
@@ -417,6 +454,124 @@ class Hub:
     async def _on_UsageGet(self, conn: Connection, m: UsageGet) -> None:
         conn.send(await self._run(self._usage_report, m))
 
+    # Do mode actions & voice
+
+    def _find_action_turn(self, chat: Chat, action_ids: list[str]) -> tuple[AssistantTurn, list[int]] | None:
+        """Locate the turn holding all `action_ids`, preserving the requested order."""
+        for turn in reversed(chat.turns):
+            if not isinstance(turn, AssistantTurn) or not turn.actions:
+                continue
+            by_id = {a.id: i for i, a in enumerate(turn.actions)}
+            if all(aid in by_id for aid in action_ids):
+                return turn, [by_id[aid] for aid in action_ids]
+        return None
+
+    def _save_chat(self, chat: Chat) -> None:
+        with self._save_lock:
+            self.store.save_chat(chat)
+
+    async def _mutate_actions(self, conn: Connection, m: ActionConfirm | ActionSkip | ActionUndo,
+                              op: str) -> None:
+        async with self._chat_lock(m.chat_id):
+            chat = self._chat(conn, m.chat_id, m.request_id)
+            if chat is None:
+                return
+            found = self._find_action_turn(chat, m.action_ids)
+            if found is None:
+                conn.send(ErrorMessage(request_id=m.request_id, code="not_found",
+                                       message="Couldn't find those actions in this chat."))
+                return
+            turn, indices = found
+
+            def run():
+                live = self._live_view()
+                for idx in indices:
+                    act = turn.actions[idx]
+                    if op == "confirm":
+                        turn.actions[idx] = apply_action(act, live)
+                    elif op == "skip":
+                        turn.actions[idx] = skip_action(act)
+                    elif op == "undo":
+                        turn.actions[idx] = undo_action(act, live)
+                self._save_chat(chat)
+
+            await self._run(run)
+            self.broadcast(ChatActions(
+                chat_id=chat.id, turn_id=turn.id,
+                actions=[a.as_protocol() for a in turn.actions],
+            ))
+
+    async def _on_ActionConfirm(self, conn: Connection, m: ActionConfirm) -> None:
+        await self._mutate_actions(conn, m, "confirm")
+
+    async def _on_ActionSkip(self, conn: Connection, m: ActionSkip) -> None:
+        await self._mutate_actions(conn, m, "skip")
+
+    async def _on_ActionUndo(self, conn: Connection, m: ActionUndo) -> None:
+        await self._mutate_actions(conn, m, "undo")
+
+    async def _on_StepApply(self, conn: Connection, m: StepApply) -> None:
+        async with self._chat_lock(m.chat_id):
+            chat = self._chat(conn, m.chat_id, m.request_id)
+            if chat is None:
+                return
+            turn = next(
+                (t for t in chat.turns if isinstance(t, AssistantTurn) and t.id == m.turn_id), None
+            )
+            if turn is None or not 0 <= m.step_index < len(turn.steps):
+                conn.send(ErrorMessage(request_id=m.request_id, code="not_found",
+                                       message=f"No step {m.step_index} on turn {m.turn_id}."))
+                return
+            step = turn.steps[m.step_index]
+            live = self._live_view()
+            if live is None:
+                conn.send(ErrorMessage(request_id=m.request_id, code="live",
+                                       message="Live isn't connected."))
+                return
+
+            def run():
+                summary = as_summary(live.session_summary())
+                snaps = list(turn.snapshots.values())
+                default_track = snaps[0] if len(snaps) == 1 else None
+                proposed = action_from_step(step, live, summary, snaps, default_track)
+                applied = apply_action(proposed, live) if proposed.status == "proposed" else proposed
+                turn.actions.append(applied)
+                self._save_chat(chat)
+
+            try:
+                await self._run(run)
+            except ValueError as e:
+                conn.send(ErrorMessage(request_id=m.request_id, code="bad_request", message=str(e)))
+                return
+            except Exception as e:  # noqa: BLE001
+                conn.send(ErrorMessage(request_id=m.request_id, code="live", message=str(e)))
+                return
+            self.broadcast(ChatActions(
+                chat_id=chat.id, turn_id=turn.id,
+                actions=[a.as_protocol() for a in turn.actions],
+            ))
+
+    async def _on_VoiceTranscribe(self, conn: Connection, m: VoiceTranscribe) -> None:
+        task = asyncio.create_task(self._transcribe(conn, m))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _transcribe(self, conn: Connection, m: VoiceTranscribe) -> None:
+        sem = self._voice_sem
+        if sem is None:
+            sem = self._voice_sem = asyncio.Semaphore(1)
+        async with sem:
+            try:
+                text = await self._run(self.transcriber.transcribe, m.audio, m.mime)
+            except VoiceError as e:
+                conn.send(VoiceTranscript(request_id=m.request_id, error=str(e)))
+                return
+            except Exception as e:  # noqa: BLE001
+                log.exception("Voice transcription failed")
+                conn.send(VoiceTranscript(request_id=m.request_id, error=f"Transcription failed: {e}"))
+                return
+            conn.send(VoiceTranscript(request_id=m.request_id, text=text))
+
     def _usage_report(self, m: UsageGet):
         titles = {c.id: c.title for c in self.store.load_closed_chats()}
         titles.update({c.id: c.title for c in self.chats.values()})
@@ -480,7 +635,9 @@ class Hub:
         engine = ChatEngine(provider, self.terms)
         turn_id = None
         try:
-            for event in engine.send(chat, text, self._live_view()):
+            for event in engine.send(chat, text, self._live_view(),
+                                     auto_actions=self.settings.auto_actions,
+                                     can_write=self.live_status.can_write):
                 if isinstance(event, TurnStatus):
                     turn_id = event.turn_id
                     self.publish(ChatStatus(chat_id=chat.id, turn_id=event.turn_id,
@@ -498,6 +655,11 @@ class Hub:
                         listen_for=event.listen_for, caution=event.caution,
                         warnings=event.warnings,
                     ))
+                elif isinstance(event, TurnActions):
+                    self.publish(ChatActions(
+                        chat_id=chat.id, turn_id=event.turn_id,
+                        actions=[a.as_protocol() for a in event.actions],
+                    ))
                 elif isinstance(event, TurnError):
                     self.publish(ErrorMessage(code="provider", message=event.message,
                                               chat_id=chat.id, turn_id=event.turn_id))
@@ -505,7 +667,7 @@ class Hub:
                     turn_id = event.turn_id
                     self._record_usage(event.record)
                     self._learn_window(provider, event.record)
-                    self.store.save_chat(chat)
+                    self._save_chat(chat)
                     self.publish(ChatDone(chat_id=chat.id, turn_id=event.turn_id,
                                           usage=event.record.as_usage() if event.record else None))
                     self.publish(ChatChanged(chat=self.summary(chat)))
@@ -514,7 +676,7 @@ class Hub:
                         self.publish(budget)
                 elif isinstance(event, ChatTitled):
                     self._record_usage(event.record)
-                    self.store.save_chat(chat)
+                    self._save_chat(chat)
                     self.publish(ChatChanged(chat=self.summary(chat)))
                 else:  # TurnStarted: its first status carries the turn id
                     turn_id = event.turn_id
@@ -572,8 +734,22 @@ class Hub:
                 selected = next((_track_ref(t) for t in tracks if t["index"] == index), None)
             except Exception:  # noqa: BLE001 - leave the chip empty rather than fail
                 selected = None
+        can_write = False
+        if link is None:
+            self._can_write_cache = None
+        elif hasattr(link, "check_writes"):
+            # Probe check_writes() once per connected link rather than writing to Live on
+            # every track selection change.
+            if self._can_write_cache is not None and self._can_write_cache[0] == id(link):
+                can_write = self._can_write_cache[1]
+            else:
+                try:
+                    can_write = bool(link.check_writes())
+                except Exception:  # noqa: BLE001 - leave can_write false if check fails
+                    can_write = False
+                self._can_write_cache = (id(link), can_write)
         return LiveStatus(connected=connected, selected_track=selected, detail=detail,
-                          example=self.example)
+                          example=self.example, can_write=can_write)
 
     async def refresh_live_status(self) -> None:
         status = await self._run(self._read_live_status)
@@ -600,7 +776,8 @@ def _chat_turn(turn, default_model: str | None = None) -> ChatTurn:
         return ChatTurn(id=turn.id, role="assistant", text=turn.text, created_at=turn.created_at,
                         steps=turn.steps or None, listen_for=turn.listen_for,
                         caution=turn.caution, warnings=turn.warnings, error=turn.error,
-                        usage=usage, looked_at=[t.ref() for t in turn.looked_at])
+                        usage=usage, looked_at=[t.ref() for t in turn.looked_at],
+                        actions=[a.as_protocol() for a in turn.actions])
     return ChatTurn(id=turn.id, role="user", text=turn.text, created_at=turn.created_at)
 
 

@@ -34,6 +34,7 @@ Changelog = "https://github.com/thi-mb/vibe2knob/releases"
 claude = ["anthropic>=1.17"]
 panel = ["anthropic>=1.17", "fastapi>=0.115", "uvicorn[standard]>=0.30", "keyring>=25"]
 window = ["vibe2knob[panel]", "pywebview>=5.3"]  # vibe2knob panel --window
+voice = ["faster-whisper>=1.1"]
 dev = ["pytest>=8", "anthropic>=1.17", "fastapi>=0.115", "uvicorn[standard]>=0.30",
        "keyring>=25", "httpx>=0.27"]
 
