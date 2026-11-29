@@ -10,9 +10,9 @@ from vibe2knob.actions import (
     parse_bool,
     parse_pan,
     parse_parameter_target,
-    parse_send_ref,
     parse_volume_target,
     propose_action,
+    resolve_send,
     skip_action,
     undo_action,
 )
@@ -47,10 +47,12 @@ def test_value_parsers():
     assert parse_pan("50R") == (pytest.approx(1.0), "50R")
     assert parse_pan(-0.2) == (pytest.approx(-0.2), "10L")
 
-    assert parse_send_ref("A") == (0, "A")
-    assert parse_send_ref("B-Delay") == (1, "B-Delay")
-    assert parse_send_ref("Send A-Reverb") == (0, "A-Reverb")
-    assert parse_send_ref(0) == (0, "A")
+    returns = [(1, "A-Reverb"), (2, "Delay")]
+    assert resolve_send("A", returns) == (0, "A-Reverb", 1)
+    assert resolve_send("B-Delay", returns) == (1, "Delay", 2)
+    assert resolve_send("Send A-Reverb", returns) == (0, "A-Reverb", 1)
+    with pytest.raises(ValueError, match="identify a unique return"):
+        resolve_send("A-Delay", returns)
 
     raw, disp, note = parse_volume_target("-6 dB")
     assert raw == pytest.approx(0.70) and disp == "-6.0 dB" and note is None
@@ -76,14 +78,14 @@ def test_parameter_target_parsing():
     raw, disp, note = parse_parameter_target(bass_mono, "on")
     assert raw == 1.0 and disp == "On" and note is None
 
-    # Normalized log-frequency (20 Hz .. 20 kHz -> 0..1)
+    # Fixtures don't establish a normalized parameter's frequency curve.
     freq = {"name": "Frequency", "value": 0.5, "min": 0.0, "max": 1.0, "is_quantized": False, "display": "632 Hz"}
-    raw, disp, note = parse_parameter_target(freq, "200 Hz")
-    assert 0.3 < raw < 0.4 and disp == "200 Hz" and note is None
+    with pytest.raises(ValueError, match="display conversion"):
+        parse_parameter_target(freq, "200 Hz")
 
     # Clamped out-of-range
-    raw, disp, note = parse_parameter_target(wet, "150 %")
-    assert raw == 1.0 and note is not None
+    with pytest.raises(ValueError, match="display conversion"):
+        parse_parameter_target(wet, "150 %")
 
     # Compound toggle strings ("Off, 120 Hz" / "On, 120 Hz") must never clamp 120 to 1.0!
     raw, disp, note = parse_parameter_target(bass_mono, "Off, 120 Hz")
@@ -91,25 +93,29 @@ def test_parameter_target_parsing():
     raw, disp, note = parse_parameter_target(bass_mono, "On, 120 Hz")
     assert raw == 1.0 and disp == "On" and note is None
 
-    # Normalized 0..1 dB parameter (Compressor Threshold) maps 0 dB -> 1.0, not 0.0
+    # A fixture can verify its current display, but not an unrelated mixer curve.
     thresh = {"name": "Threshold", "value": 0.5, "min": 0.0, "max": 1.0, "is_quantized": False, "display": "-18.0 dB"}
-    raw, disp, note = parse_parameter_target(thresh, "0 dB")
-    assert raw == pytest.approx(1.0) and disp == "0 dB" and note is None
-    raw, disp, note = parse_parameter_target(thresh, "-18 to -24 dB")
-    assert 0.25 < raw < 0.45 and disp == "-21 dB" and note is None
+    assert parse_parameter_target(thresh, "-18 dB")[0] == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="display conversion"):
+        parse_parameter_target(thresh, "-18 to -24 dB")
 
     # Sub-15 Hz LFO rate or normalized ms/s refuse to guess without raw_value
     rate = {"name": "Rate", "value": 0.3, "min": 0.0, "max": 1.0, "is_quantized": False, "display": "0.50 Hz"}
-    with pytest.raises(ValueError, match="raw_value"):
+    with pytest.raises(ValueError, match="display conversion"):
         parse_parameter_target(rate, "0.5-1 Hz")
     attack = {"name": "Attack", "value": 0.2, "min": 0.0, "max": 1.0, "is_quantized": False, "display": "5.00 ms"}
-    with pytest.raises(ValueError, match="raw_value"):
+    with pytest.raises(ValueError, match="display conversion"):
         parse_parameter_target(attack, "10 ms")
 
     # Semitone unit ("+12 st") isn't misread as seconds ("s")
     pitch = {"name": "Transpose", "value": 0.0, "min": -48.0, "max": 48.0, "is_quantized": False, "display": "0 st"}
     raw, disp, note = parse_parameter_target(pitch, "+12 st")
-    assert raw == pytest.approx(12.0) and disp == "12 st" and note is None
+    assert raw == pytest.approx(12.0) and disp == "+12 st" and note is None
+    quantized = {"name": "Attack", "value": 3.0, "min": 0.0, "max": 6.0,
+                 "is_quantized": True, "display": "10 ms"}
+    assert parse_parameter_target(quantized, "10ms") == (3.0, "10 ms", None)
+    with pytest.raises(ValueError, match="display conversion"):
+        parse_parameter_target(quantized, "30 ms")
 
 
 def test_delta_db_from_silence_and_nan_guards():
@@ -209,6 +215,26 @@ def test_skip_and_failed_proposals():
 
     missing = propose_action({"kind": "mute", "track": "Does Not Exist", "value": "on"}, live, summary, [])
     assert missing.status == "failed" and missing.note is not None
+
+
+def test_action_writes_are_bound_to_the_set_and_return():
+    live = FakeLive(returns=("A-Delay", "B-Reverb"))
+    summary = as_summary(live.session_summary())
+    spec = {"kind": "send", "track": summary.tracks[0].name, "send": "A-Reverb", "value": "50 %"}
+    assert propose_action(spec, live, summary, []).status == "failed"
+    action = propose_action({**spec, "send": "B-Reverb"}, live, summary, [])
+    assert action.status == "proposed"
+    applied = apply_action(action, live)
+    assert applied.status == "applied"
+
+    different_set = FakeLive(returns=("A-Delay", "B-Reverb"))
+    different_set.set_send(0, 1, 0.5)
+    assert undo_action(applied, different_set).status == "applied"
+    assert different_set.send_level(0, 1) == 0.5
+    live.returns.reverse()
+    refused = undo_action(applied, live)
+    assert refused.status == "applied" and "return track" in refused.note
+    assert live.send_level(0, 1) == 0.5
 
 
 def test_action_from_step():

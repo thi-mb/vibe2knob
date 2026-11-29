@@ -17,7 +17,6 @@ Every action goes through the same pipeline whether it came from the model's
 
 from __future__ import annotations
 
-import logging
 import math
 import re
 import uuid
@@ -26,15 +25,14 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from live_bridge.curves import db_to_volume, volume_display, volume_to_db
-from live_bridge.link import LiveError, mute_display, pan_display, took
+from live_bridge.link import LiveError, WriteUnconfirmed, mute_display, pan_display
+from live_bridge.vendor.AbletonOSC.vibe2knob_api import display_number
 
 from .advice import Step
 from .protocol import Action, ActionKind, ActionStatus, TrackRef
 from .session import SessionSummary
 from .state import Device, Parameter, TrackState
 from .stock_devices import canonical
-
-log = logging.getLogger("vibe2knob.actions")
 
 MAX_ACTIONS = 8
 
@@ -57,6 +55,7 @@ class StoredAction(BaseModel):
     after: str
     status: ActionStatus = "proposed"
     note: str | None = None
+    step_index: int | None = None
 
     # Execution & undo metadata (kept on the hub, never sent on the wire).
     track_index: int
@@ -66,6 +65,12 @@ class StoredAction(BaseModel):
     before_raw: float | bool | None = None
     after_raw: float | bool | None = None
     applied_raw: float | bool | None = None
+    session_id: str | None = None
+    track_id: int | None = None
+    device_id: int | None = None
+    return_id: int | str | None = None
+    pending_receipt: str | None = None
+    pending_undo: str | None = None
 
     def as_protocol(self) -> Action:
         return Action(
@@ -79,7 +84,25 @@ class StoredAction(BaseModel):
             after=self.after,
             status=self.status,
             note=self.note,
+            step_index=self.step_index,
         )
+
+    def target(self) -> dict:
+        return {
+            "kind": self.kind,
+            "session_id": self.session_id,
+            "track_index": self.track_index,
+            "track_id": self.track_id,
+            "track_name": self.track.name,
+            "device_index": self.device_index,
+            "device_id": self.device_id,
+            "device_name": self.device,
+            "parameter_index": self.parameter_index,
+            "parameter_name": "Device On" if self.kind == "device_on" else self.parameter,
+            "send_index": self.send_index,
+            "return_id": self.return_id,
+            "return_name": self.send,
+        }
 
 
 # Value parsing helpers
@@ -90,10 +113,18 @@ _RANGE_RE = re.compile(
     rf"([+-]?\d+(?:\.\d+)?)\s*(?:to|[-–—])\s*([+-]?\d+(?:\.\d+)?)\s*({_UNITS})?(?![A-Za-z])",
     re.IGNORECASE,
 )
-_SINGLE_RE = re.compile(rf"([+-]?\d+(?:\.\d+)?)\s*({_UNITS})?(?![A-Za-z])", re.IGNORECASE)
-_UNIT_HEAD_RE = re.compile(rf"^({_UNITS})(?![A-Za-z])", re.IGNORECASE)
 _PAN_LR_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([LR])$", re.IGNORECASE)
-_SEND_LETTER_RE = re.compile(r"^([A-Za-z])(?:\b|[-_\s].*)?$")
+_READ_CONTEXT = object()
+
+
+def write_context(live) -> dict | None:
+    read = getattr(live, "write_context", None)
+    if read is not None:
+        try:
+            return read()
+        except LiveError:
+            pass
+    return None
 
 
 def _finite(val: float, label: str = "Value") -> float:
@@ -144,27 +175,23 @@ def parse_pan(value: Any) -> tuple[float, str]:
         raise ValueError(f"Couldn't read pan value {value!r} (use e.g. '25L', 'C', '30R').") from e
 
 
-def parse_send_ref(ref: Any) -> tuple[int, str]:
-    """Parse a send name or index ("A", "A-Reverb", 0) -> (send_index, label)."""
-    if isinstance(ref, int) and not isinstance(ref, bool):
-        if ref < 0:
-            raise ValueError(f"Send index must be >= 0, not {ref}.")
-        letter = chr(ord("A") + ref) if ref < 26 else str(ref)
-        return ref, letter
-    text = str(ref).strip()
-    if not text:
-        raise ValueError("Missing send name (e.g. 'A' or 'A-Reverb').")
-    if text.isdigit():
-        idx = int(text)
-        letter = chr(ord("A") + idx) if idx < 26 else text
-        return idx, letter
-    # Strip optional leading "Send "
-    cleaned = re.sub(r"^send\s+", "", text, flags=re.IGNORECASE).strip()
-    m = _SEND_LETTER_RE.match(cleaned)
-    if m:
-        letter = m.group(1).upper()
-        return ord(letter) - ord("A"), cleaned
-    raise ValueError(f"Couldn't tell which send {ref!r} is (use e.g. 'A' or 'A-Reverb').")
+def resolve_send(ref: str, returns: list) -> tuple[int, str, int | str]:
+    """Resolve an actual return name, or an explicit send letter, in this Set."""
+    def normalize(name: str) -> str:
+        return " ".join(re.split(r"[-_\s]+", name.strip().casefold()))
+
+    wanted = normalize(re.sub(r"^send\s+", "", (ref or "").strip(), flags=re.I))
+    names = [(i, name, token) for i, (token, name) in enumerate(returns)]
+    exact = [item for item in names if normalize(item[1]) == wanted]
+    if len(exact) == 1:
+        return exact[0]
+    if not exact:
+        for i, name, token in names:
+            letter = chr(ord("a") + i)
+            actual = normalize(name)
+            if wanted == letter or wanted == f"{letter} {actual}":
+                return i, name, token
+    raise ValueError(f"Send {ref!r} doesn't identify a unique return in this Live Set.")
 
 
 def parse_volume_target(
@@ -246,32 +273,13 @@ def _clean_target_text(text: str) -> str:
     return re.sub(r"\([^)]*\)", "", text).strip()
 
 
-def _extract_number_and_unit(text: str) -> tuple[float | None, str]:
-    """Extract a target number (midpoint if given a range like '120-140 %') and unit."""
-    cleaned = _clean_target_text(text)
-    rm = _RANGE_RE.search(cleaned)
-    if rm:
-        a, b = float(rm.group(1)), float(rm.group(2))
-        unit = (rm.group(3) or "").strip()
-        if not unit:
-            tail = cleaned[rm.end():].strip()
-            um = _UNIT_HEAD_RE.match(tail)
-            if um:
-                unit = um.group(1)
-        return (a + b) / 2.0, unit
-    m = _SINGLE_RE.search(cleaned)
-    if m:
-        return float(m.group(1)), (m.group(2) or "").strip()
-    return None, ""
-
-
-def _clamp(val: float, low: float, high: float) -> tuple[float, str | None]:
-    val = _finite(val)
-    if val < low:
-        return low, f"Clamped to parameter minimum ({low:g})."
-    if val > high:
-        return high, f"Clamped to parameter maximum ({high:g})."
-    return val, None
+def _parameter_label(value: Any) -> str:
+    label = _clean_target_text(str(value)).replace("−", "-")
+    range_match = _RANGE_RE.fullmatch(label)
+    if range_match:
+        start, end = float(range_match[1]), float(range_match[2])
+        return f"{(start + end) / 2:g} {range_match[3] or ''}".strip()
+    return label
 
 
 def parse_parameter_target(
@@ -279,101 +287,46 @@ def parse_parameter_target(
     value: Any,
     raw_value: float | None = None,
 ) -> tuple[float, str, str | None]:
-    """Convert a requested target value for a device parameter into (raw, display_preview, note)."""
-    p = param.model_dump() if isinstance(param, Parameter) else dict(param)
-    low = float(p["min"]) if p.get("min") is not None else 0.0
-    high = float(p["max"]) if p.get("max") is not None else 1.0
-    is_q = bool(p.get("is_quantized"))
-    cur_val = p.get("value")
-    cur_disp = str(p.get("display") or "")
-    cur_num, cur_unit = _extract_number_and_unit(cur_disp)
-    cur_unit_low = cur_unit.lower()
-    normalized = low == 0.0 and high == 1.0
-
-    if raw_value is not None:
-        raw = _finite(raw_value, "raw_value")
-        if is_q:
-            raw = float(round(raw))
-        raw, note = _clamp(raw, low, high)
-        shown = str(value).strip() if value is not None and str(value).strip() else f"{raw:g}"
-        return raw, shown, note
-
-    # Boolean / toggle quantized parameter (0..1): never fall through to clamp arbitrary numbers.
-    if is_q and normalized:
-        b = parse_bool(value)
-        return (1.0 if b else 0.0), ("On" if b else "Off"), None
-
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        num = _finite(value)
-        if is_q:
-            num = float(round(num))
-        raw, note = _clamp(num, low, high)
-        return raw, f"{raw:g}", note
-
-    text = str(value).strip()
-    num, unit = _extract_number_and_unit(text)
-    if num is None:
-        raise ValueError(f"Couldn't read a value for {p.get('name', 'parameter')} from {value!r}.")
-
-    unit_low = unit.lower()
-    note: str | None = None
-
-    if is_q:
-        raw, note = _clamp(float(round(num)), low, high)
-        return raw, _clean_target_text(text) or f"{raw:g}", note
-
-    if unit_low == "%":
-        if cur_unit == "%" and isinstance(cur_val, (int, float)) and abs(float(cur_val)) > 1e-4 and cur_num:
-            scale = cur_num / float(cur_val)
-            raw = num / scale
-        elif low == 0.0 and high <= 4.0:
-            raw = num / 100.0
-        else:
-            raw = num
-        raw, note = _clamp(raw, low, high)
-        return raw, f"{num:g} %", note
-
-    # Normalized 0..1 dB parameter (e.g. Compressor Threshold): handle BEFORE `low <= num <= high`
-    # so "0 dB" maps to 1.0 (0 dB), not 0.0 (-inf dB).
-    if normalized and unit_low == "db" and cur_unit_low == "db":
-        raw = db_to_volume(num, send=True)
-        raw, note = _clamp(raw, low, high)
-        return raw, f"{num:g} dB", note
-
-    if unit_low in ("hz", "khz"):
-        hz = num * 1000.0 if unit_low == "khz" else num
-        if high >= 100.0:
-            raw, note = _clamp(hz, low, high)
-            return raw, f"{num:g} {unit}", note
-        cur_hz = (cur_num * 1000.0 if cur_unit_low == "khz" else cur_num) if cur_num is not None else None
-        # Only use Live's 20 Hz..20 kHz audio-frequency log curve for audio-band frequency params,
-        # not sub-15 Hz LFO/chorus rates.
-        if normalized and (cur_hz is None or cur_hz >= 15.0) and hz >= 15.0:
-            hz_clamped = max(20.0, min(20000.0, hz))
-            norm = math.log(hz_clamped / 20.0) / math.log(20000.0 / 20.0)
-            raw, note = _clamp(norm, low, high)
-            return raw, f"{num:g} {unit}", note
-        raise ValueError(
-            f'Can\'t map "{text}" to a normalized 0..1 value for {p.get("name", "parameter")} '
-            "without raw_value."
-        )
-
-    # Normalized 0..1 time/pitch parameters (ms, s, st, ct) use non-linear device curves:
-    # refuse to guess rather than slamming the knob to 1.0 or writing seconds as raw 0..1.
-    if normalized and unit_low in ("ms", "s", "st", "ct"):
-        raise ValueError(
-            f'Can\'t map "{text}" to a normalized 0..1 value for {p.get("name", "parameter")} '
-            "without raw_value."
-        )
-
-    # Direct numeric unit (dB, ms, s, st, etc. where min..max is in native units) or unitless
-    if low <= num <= high:
-        shown = f"{num:g} {unit}".strip() if unit else f"{num:g}"
-        return num, shown, None
-
-    raw, note = _clamp(num, low, high)
-    shown = f"{num:g} {unit}".strip() if unit else f"{raw:g}"
-    return raw, shown, note
+    """Resolve a fixture parameter without a Live display converter."""
+    p = param.model_dump() if isinstance(param, Parameter) else param
+    low, high = p.get("min"), p.get("max")
+    if low is None or high is None:
+        raise ValueError(f"Live didn't report a range for {p['name']}.")
+    is_quantized = p.get("is_quantized")
+    current, display = p.get("value"), p.get("display") or ""
+    label = _parameter_label(value)
+    wanted, shown = display_number(label), display_number(display)
+    if raw_value is not None or isinstance(value, (int, float)) and not isinstance(value, bool):
+        raw = _finite(raw_value if raw_value is not None else value)
+        if is_quantized and raw != round(raw):
+            raise ValueError(f"{p['name']} requires a whole-number index.")
+        if not low <= raw <= high:
+            raise ValueError(f"The raw value is outside the range for {p['name']}.")
+        return raw, display if raw == current and display else f"{raw:g}", None
+    if current is not None and (label.casefold() == display.casefold() or wanted is not None and wanted == shown):
+        return float(current), display, None
+    if is_quantized:
+        if low == 0 and high == 1 and display.casefold() in ("on", "off"):
+            on = parse_bool(label)
+            return float(on), "On" if on else "Off", None
+        raise ValueError(f"Can't map {label!r} to an option for {p['name']} without Live's display conversion.")
+    if wanted is not None:
+        number, unit = wanted
+        # Fixtures only supply one sample. Percent controls with a zero origin have
+        # a conventional scale, while other units must already be in native values.
+        if unit == "%" and low == 0 and shown and shown[1] == "%" and shown[0] and current:
+            raw = number * float(current) / shown[0]
+            if low <= raw <= high:
+                return raw, f"{number:g} %", None
+        elif unit == "":
+            raw = number
+            if low <= raw <= high:
+                return raw, f"{raw:g}", None
+        elif shown and shown[1] == unit and isinstance(current, (float, int)) and math.isclose(
+            shown[0], current, rel_tol=0.01, abs_tol=0.01,
+        ) and low <= number <= high:
+            return number, label, None
+    raise ValueError(f"Can't map {label!r} to a raw value for {p['name']} without Live's display conversion.")
 
 
 # Resolution helpers
@@ -519,6 +472,59 @@ def propose_action(
     summary: SessionSummary | None,
     tracks: list[TrackState],
     default_track: TrackState | None = None,
+    *,
+    context=_READ_CONTEXT,
+) -> StoredAction:
+    if context is _READ_CONTEXT:
+        context = write_context(live)
+    action = _resolve_action(spec, live, summary, tracks, default_track, context)
+    if action.status != "proposed":
+        return action
+    if context is None:
+        if hasattr(live, "write_context"):
+            action.status = "failed"
+            action.note = "Live's write identities are unavailable. Update AbletonOSC with setup-live and reconnect."
+        return action
+    try:
+        _bind_target(action, context)
+        if action.kind == "parameter" and hasattr(live, "resolve_parameter_value"):
+            raw = spec.get("raw_value")
+            label = spec.get("value")
+            if isinstance(label, (int, float)) and not isinstance(label, bool):
+                raw = label if raw is None else raw
+            if raw is not None:
+                raw = _finite(raw)
+            action.after_raw, action.after = live.resolve_parameter_value(
+                action.target(), raw, _parameter_label(label),
+            )
+    except (LiveError, ValueError) as exc:
+        action.status = "failed"
+        action.note = str(exc)
+    return action
+
+
+def _bind_target(action: StoredAction, context: dict) -> None:
+    tracks = context["tracks"]
+    if not 0 <= action.track_index < len(tracks):
+        raise LiveError("The target track is no longer in Live.")
+    track_id, name, devices = tracks[action.track_index]
+    if name != action.track.name:
+        raise LiveError(f'The target track changed or moved in Live. This slot now holds "{name}".')
+    action.session_id = context["session_id"]
+    action.track_id = track_id
+    if action.device_index is not None:
+        if not 0 <= action.device_index < len(devices):
+            raise LiveError("The target device is no longer in Live.")
+        action.device_id = devices[action.device_index]
+
+
+def _resolve_action(
+    spec: dict,
+    live,
+    summary: SessionSummary | None,
+    tracks: list[TrackState],
+    default_track: TrackState | None,
+    context: dict | None,
 ) -> StoredAction:
     """Resolve one proposed action against Live/snapshots into a StoredAction."""
     kind: ActionKind = spec["kind"]
@@ -591,8 +597,7 @@ def propose_action(
             )
 
         if kind == "send":
-            send_ref = spec.get("send")
-            send_index, send_label = parse_send_ref(send_ref)
+            send_index, send_label, return_id = resolve_send(spec.get("send"), (context or {}).get("returns", []))
             before_raw: float | None = None
             before: str | None = None
             if live is not None and hasattr(live, "get_send"):
@@ -615,6 +620,7 @@ def propose_action(
                 note=note,
                 track_index=track_ref.index,
                 send_index=send_index,
+                return_id=return_id,
                 before_raw=before_raw,
                 after_raw=after_raw,
             )
@@ -673,7 +679,10 @@ def propose_action(
                     p_err or f'Parameter "{param_name}" not found.',
                     device=dev.name, parameter=param_name,
                 )
-            after_raw, after, note = parse_parameter_target(param, value, raw_value=raw_value)
+            if hasattr(live, "resolve_parameter_value"):
+                after_raw, after, note = None, fallback_after, None
+            else:
+                after_raw, after, note = parse_parameter_target(param, value, raw_value=raw_value)
             before_raw = float(param["value"]) if param.get("value") is not None else None
             before = param.get("display") or (f"{before_raw:g}" if before_raw is not None else None)
             return StoredAction(
@@ -700,7 +709,18 @@ def propose_action(
 
 
 def _verify_track_identity(action: StoredAction, live) -> dict:
-    """Read track state and verify the track at track_index still has the expected name."""
+    """Check the fixture's current bindings before a FakeLive write."""
+    context = write_context(live)
+    if not action.session_id or not context or context["session_id"] != action.session_id:
+        raise LiveError("The Live Set changed or this action predates Set tracking. Ask for a new action.")
+    current = action.model_copy()
+    _bind_target(current, context)
+    if current.track_id != action.track_id or current.device_id != action.device_id:
+        raise LiveError("The target track or device moved in Live.")
+    if action.send_index is not None:
+        returns = context["returns"]
+        if action.send_index >= len(returns) or returns[action.send_index] != [action.return_id, action.send]:
+            raise LiveError("The target return track changed or moved in Live.")
     state = live.track_state(action.track_index)
     actual_name = state["track"].get("name")
     if actual_name and actual_name != action.track.name:
@@ -783,30 +803,71 @@ def _same_value(a: float | bool | None, b: float | bool | None) -> bool:
         return False
     if isinstance(a, bool) or isinstance(b, bool):
         return bool(a) == bool(b)
-    return took(a, b)
+    return math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-7)
+
+
+def _perform_write(action: StoredAction, live, value, expected, receipt_id: str) -> dict:
+    if not action.session_id or action.track_id is None:
+        raise LiveError("This action predates Live Set tracking. Ask for a new action.")
+    guarded = getattr(live, "guarded_write", None)
+    if guarded is not None:
+        return guarded(action.target(), value, expected, receipt_id)
+    # FakeLive keeps the transport-free path for examples and tests.
+    with live.action_lock:
+        before, display = _read_current(action, live)
+        if before is None:
+            raise LiveError("Couldn't read the original value from Live.")
+        if expected is not None and not _same_value(before, expected):
+            raise LiveError("This value changed in Live. The action was left alone.")
+        if _same_value(before, value):
+            return {"before_raw": before, "before": display, "value": before, "display": display}
+        result = _write_value(action, live, value)
+        return {"before_raw": before, "before": display, **result}
+
+
+def _shown_value(action: StoredAction, raw, shown: str | None) -> str:
+    if shown is not None:
+        return shown
+    if action.kind in ("volume", "send"):
+        return volume_display(raw, send=action.kind == "send") or f"{raw:g}"
+    if action.kind == "pan":
+        return pan_display(raw)
+    if action.kind in ("mute", "solo"):
+        return mute_display(raw)
+    return f"{raw:g}"
+
+
+def _applied(action: StoredAction, result: dict) -> StoredAction:
+    return action.model_copy(update={
+        "before_raw": result["before_raw"],
+        "before": _shown_value(action, result["before_raw"], result.get("before")),
+        "applied_raw": result["value"],
+        "after": _shown_value(action, result["value"], result.get("display")),
+        "status": "applied",
+        "note": action.note if action.status == "proposed" else None,
+        "pending_receipt": None,
+    })
 
 
 def apply_action(action: StoredAction, live) -> StoredAction:
-    """Apply a proposed action to Live, reading back what Live took."""
+    """Apply one action and keep an unacknowledged write recoverable."""
     if action.status != "proposed":
         return action
     if live is None:
         return action.model_copy(update={"status": "failed", "note": "Live isn't connected."})
     if action.after_raw is None:
         return action.model_copy(update={"status": "failed", "note": "No target value to apply."})
+    receipt_id = uuid.uuid4().hex
     try:
-        before_raw, before_disp = _read_current(action, live)
-        res = _write_value(action, live, action.after_raw)
-    except (LiveError, ValueError) as e:
-        return action.model_copy(update={"status": "failed", "note": str(e)})
-    return action.model_copy(update={
-        "before_raw": before_raw if before_raw is not None else action.before_raw,
-        "before": before_disp if before_disp is not None else action.before,
-        "applied_raw": res["value"],
-        "after": res.get("display") or action.after,
-        "status": "applied",
-        "note": action.note,
-    })
+        result = _perform_write(action, live, action.after_raw, None, receipt_id)
+    except WriteUnconfirmed:
+        return action.model_copy(update={
+            "status": "unconfirmed", "pending_receipt": receipt_id,
+            "note": "Live may have applied this change. Check its receipt before undoing.",
+        })
+    except (LiveError, ValueError) as exc:
+        return action.model_copy(update={"status": "failed", "note": str(exc)})
+    return _applied(action, result)
 
 
 def skip_action(action: StoredAction) -> StoredAction:
@@ -816,27 +877,51 @@ def skip_action(action: StoredAction) -> StoredAction:
 
 
 def undo_action(action: StoredAction, live) -> StoredAction:
-    """Restore an applied action's prior value if Live still holds what the hub set."""
-    if action.status != "applied":
+    """Restore the prior value only if it is safe, resolving missing receipts first."""
+    if action.status not in ("applied", "unconfirmed"):
         return action
     if live is None:
         return action.model_copy(update={"note": "Can't undo: Live isn't connected."})
-    if action.before_raw is None:
-        return action.model_copy(update={"note": "Can't undo: original value wasn't recorded."})
+    if action.pending_receipt or action.pending_undo:
+        current = write_context(live)
+        if not current or current["session_id"] != action.session_id:
+            return action.model_copy(update={
+                "note": "The original Live write session is unavailable. Check the setting in Live.",
+            })
+        try:
+            result = live.write_receipt(action.pending_receipt or action.pending_undo)
+        except LiveError as exc:
+            if action.pending_receipt:
+                return action.model_copy(update={
+                    "status": "failed", "pending_receipt": None, "note": str(exc),
+                })
+            return action.model_copy(update={"pending_undo": None, "note": f"Undo failed: {exc}"})
+        if result is None:
+            return action.model_copy(update={"note": "Live hasn't confirmed the result. Check the value in Live."})
+        if action.pending_undo:
+            return _undone(action, result)
+        action = _applied(action, result)
+    if action.before_raw is None or action.applied_raw is None:
+        return action.model_copy(update={"note": "Can't undo: the original or applied value is missing."})
+    receipt_id = uuid.uuid4().hex
     try:
-        cur_raw, cur_disp = _read_current(action, live)
-    except (LiveError, ValueError) as e:
-        return action.model_copy(update={"note": f"Can't undo: {e}"})
-    if action.applied_raw is not None and cur_raw is not None and not _same_value(action.applied_raw, cur_raw):
-        shown = cur_disp or f"{cur_raw}"
+        result = _perform_write(action, live, action.before_raw, action.applied_raw, receipt_id)
+    except WriteUnconfirmed:
         return action.model_copy(update={
-            "note": f"Not undone: this changed in Live since vibe2knob set it (now {shown})."
+            "pending_undo": receipt_id, "note": "Live hasn't confirmed Undo. Try Undo again to check the receipt.",
         })
-    try:
-        _write_value(action, live, action.before_raw)
-    except (LiveError, ValueError) as e:
-        return action.model_copy(update={"note": f"Undo failed: {e}"})
-    return action.model_copy(update={"status": "undone", "note": None})
+    except (LiveError, ValueError) as exc:
+        return action.model_copy(update={"note": f"Can't undo: {exc}"})
+    return _undone(action, result)
+
+
+def _undone(action: StoredAction, result: dict) -> StoredAction:
+    if not _same_value(action.before_raw, result["value"]):
+        return action.model_copy(update={
+            "pending_undo": None, "applied_raw": result["value"],
+            "note": "Live accepted a different value while undoing. Check the setting in Live.",
+        })
+    return action.model_copy(update={"status": "undone", "pending_undo": None, "note": None})
 
 
 def action_from_step(
@@ -845,6 +930,8 @@ def action_from_step(
     summary: SessionSummary | None,
     tracks: list[TrackState],
     default_track: TrackState | None = None,
+    *,
+    context=_READ_CONTEXT,
 ) -> StoredAction:
     """Turn an on-track Teach step card into a StoredAction for `step.apply`."""
     if not step.on_track or step.action in ("add_device", "remove", "reorder"):
@@ -854,18 +941,14 @@ def action_from_step(
             f'"{step.device}" is inside the {step.chain} rack chain; AbletonOSC can only '
             "adjust top-level devices."
         )
+    if context is not _READ_CONTEXT and step.track_index is None:
+        raise ValueError("This step doesn't identify one Live track. Ask for an updated step.")
     track_name = step.track
     if step.track_index is not None and summary is not None:
         found = summary.track(step.track_index)
-        if found:
-            # Resolve directly by index so duplicate track names never fail.
-            single_summary = SessionSummary(
-                live_version=summary.live_version,
-                tempo=summary.tempo,
-                tracks=[found],
-            )
-            summary = single_summary
-            track_name = found.name
+        if found is None or found.name != track_name:
+            raise ValueError("The step's track moved or changed in Live. Ask for an updated step.")
+        summary = SessionSummary(tracks=[found])
     if step.action in ("enable", "disable"):
         spec = {
             "kind": "device_on",
@@ -885,7 +968,7 @@ def action_from_step(
         }
     else:
         raise ValueError(f"Step action {step.action!r} can't be applied automatically.")
-    return propose_action(spec, live, summary, tracks, default_track)
+    return propose_action(spec, live, summary, tracks, default_track, context=context)
 
 
 def format_action(action: StoredAction) -> str:

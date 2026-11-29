@@ -257,6 +257,9 @@ function ChatView({ state, actions, pickerOpen, setPickerOpen }: ChatViewProps) 
           chatId={chat?.id ?? "none"}
           turns={turns}
           canWrite={canWrite}
+          pendingSteps={new Set(Object.values(state.pendingSteps).map(
+            ({ turnId, stepIndex }) => `${turnId}:${stepIndex}`,
+          ))}
           progress={chat ? state.progress[chat.id] : undefined}
           trackColors={trackColors}
           inContext={inContext}

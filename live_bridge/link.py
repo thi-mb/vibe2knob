@@ -39,6 +39,10 @@ class LiveError(RuntimeError):
     pass
 
 
+class WriteUnconfirmed(LiveError):
+    """The write was sent, but its receipt hasn't arrived."""
+
+
 class NotSupportedYet(LiveError):
     """A write to Live that's planned (Do mode) but not built yet."""
 
@@ -46,6 +50,7 @@ class NotSupportedYet(LiveError):
 class LiveLink:
     def __init__(self):
         self._state_lock = threading.Lock()
+        self.action_lock = threading.Lock()
         self._status = OFFLINE
         self._detail = "Not connected yet."
         self._selected = None
@@ -193,7 +198,7 @@ class LiveLink:
         raise NotSupportedYet("This Live connection can't read device parameters.")
 
     def check_writes(self):
-        """True if Live takes writes: sets a track's mute to what it already is, reads back."""
+        """Whether this connection supports guarded writes."""
         return False
 
 

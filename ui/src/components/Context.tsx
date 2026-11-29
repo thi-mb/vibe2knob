@@ -137,7 +137,9 @@ export function ContextBar({
             className={mode === "do" ? "active" : ""}
             aria-pressed={mode === "do"}
             disabled={!canWrite && mode !== "do"}
-            title={!canWrite ? "Connect Live to use Do mode" : "Propose changes to apply in Live"}
+            title={canWrite ? "Propose changes to apply in Live" : canSee
+              ? "Run vibe2knob setup-live and restart Live to enable Do mode"
+              : "Connect Live to use Do mode"}
             onClick={() => {
               if (mode !== "do") onMode("do");
             }}

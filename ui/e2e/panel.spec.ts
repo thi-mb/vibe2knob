@@ -350,11 +350,32 @@ test("Teach step cards can apply an on-track change and undo it", async ({ page 
   await expect(page.getByRole("button", { name: /Apply step 1: Utility/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /Apply step 3:/ })).toHaveCount(0);
 
-  await page.getByRole("button", { name: /Apply step 1: Utility/ }).click();
+  const apply = page.getByRole("button", { name: /Apply step 1: Utility/ });
+  await page.evaluate(() => {
+    const hub = window.__fakeHub!;
+    const receive = hub.receive.bind(hub);
+    hub.receive = (socket, message) => {
+      if (message.type === "step.apply") {
+        hub.receive = receive;
+        socket.deliver({
+          v: 1, type: "error", request_id: message.request_id ?? null, code: "live",
+          message: "Live is temporarily unavailable.", chat_id: null, turn_id: null,
+        });
+      } else receive(socket, message);
+    };
+  });
+  await apply.click();
+  await expect(page.getByText("Live is temporarily unavailable.")).toBeVisible();
+  await expect(apply).toBeEnabled();
+  await expect(apply).toHaveText("APPLY");
+  await apply.click();
   const actions = page.getByRole("region", { name: "Actions" });
   await expect(actions).toContainText("APPLIED");
+  await expect(apply).toHaveText("APPLIED");
+  await expect(apply).toBeDisabled();
   await actions.getByRole("button", { name: /Undo Warm Pad Utility/ }).click();
   await expect(actions).toContainText("UNDONE");
+  await expect(apply).toBeEnabled();
 });
 
 test("Settings › Do mode configures default mode and auto-apply, and Voice shows status", async ({ page }) => {

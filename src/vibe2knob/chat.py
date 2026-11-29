@@ -27,7 +27,7 @@ from typing import Annotated, Callable, Iterable, Iterator, Literal, Union
 
 from pydantic import BaseModel, Field
 
-from .actions import StoredAction, apply_action, format_action
+from .actions import StoredAction, apply_action, format_action, write_context
 from .advice import Step, format_step
 from .knowledge import Term, load_terms, match_terms
 from .prompt import build_chat_system_prompt, build_chat_user_message
@@ -98,6 +98,7 @@ class AssistantTurn(BaseModel):
     actions: list[StoredAction] = Field(
         default_factory=list, description="Do mode actions proposed or applied on this turn."
     )
+    write_context: dict | None = None
     usage: dict = Field(
         default_factory=dict,
         description="The provider's raw counts, summed over the turn's rounds (`rounds`).",
@@ -436,7 +437,10 @@ class ChatEngine:
         turn = AssistantTurn()
         yield TurnStarted(turn.id)
         yield TurnStatus(turn.id, "reading")
+        scope = write_context(live) if can_write is not False else None
         ctx = gather_context(chat.context, live)
+        if chat.mode == "do" and scope and ctx.summary:
+            ctx.summary.return_tracks = [name for _, name in scope["returns"]]
         turn.snapshots = {str(i): s for _, i, s in ctx.detail}
         messages = self.build_messages(chat, text, ctx)
         chat.turns.append(UserTurn(text=text))
@@ -444,7 +448,8 @@ class ChatEngine:
         system, tools = self._for_mode(chat.mode)
         only = ctx.detail[0][2] if len(ctx.detail) == 1 else None
         tool_ctx = ToolContext(ctx.check_tracks(), only, live=live, summary=ctx.summary,
-                               detail={i for _, i, _ in ctx.detail}, reads_left=MAX_READS)
+                               detail={i for _, i, _ in ctx.detail}, reads_left=MAX_READS,
+                               write_context=scope)
         prose: list[str] = []
         steps_chars = calls_chars = 0
         usages: list[dict] = []
@@ -492,6 +497,7 @@ class ChatEngine:
                 results[c.id] = outcome.result or "Shown to the user."
                 if outcome.steps is not None and outcome.steps.steps:
                     turn.steps = outcome.steps.steps
+                    turn.write_context = scope
                     turn.listen_for = outcome.steps.listen_for
                     turn.caution = outcome.steps.caution
                     yield TurnSteps(turn.id, turn.steps, turn.listen_for, turn.caution,

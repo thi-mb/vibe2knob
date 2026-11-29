@@ -19,12 +19,17 @@ WHEEL_NEEDS = {
     "live_bridge/fixtures/session/*.json": 1,
     "live_bridge/vendor/AbletonOSC/__init__.py": 1,  # what `vibe2knob setup-live` installs
     "live_bridge/vendor/AbletonOSC/manager.py": 1,
+    "live_bridge/vendor/AbletonOSC/vibe2knob_api.py": 1,
     "live_bridge/vendor/AbletonOSC/abletonosc/*.py": 10,
     "live_bridge/vendor/AbletonOSC/pythonosc/*.py": 5,
     "live_bridge/vendor/AbletonOSC/LICENSE.md": 1,
     "*.dist-info/licenses/NOTICE": 1,
 }
-SDIST_NEEDS = {"*/ui/dist/index.html": 1, "*/live_bridge/vendor/AbletonOSC/manager.py": 1}
+SDIST_NEEDS = {
+    "*/ui/dist/index.html": 1,
+    "*/live_bridge/vendor/AbletonOSC/manager.py": 1,
+    "*/live_bridge/vendor/AbletonOSC/vibe2knob_api.py": 1,
+}
 
 
 def check(names: list[str], needs: dict[str, int], label: str) -> list[str]:

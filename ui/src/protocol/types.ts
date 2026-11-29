@@ -786,7 +786,11 @@ export interface Action {
    * The value to set, as Live would show it, e.g. "-3.0 dB".
    */
   after: string;
-  status: "proposed" | "applied" | "skipped" | "failed" | "undone";
+  status: "proposed" | "applied" | "skipped" | "failed" | "undone" | "unconfirmed";
+  /**
+   * The Teach step that created this action.
+   */
+  step_index: number | null;
   /**
    * Why it failed or was skipped, or what the hub corrected.
    */
@@ -1032,6 +1036,10 @@ export interface ChatActions {
    * Protocol version.
    */
   v: 1;
+  /**
+   * Set by the client; echoed on the hub's reply or error.
+   */
+  request_id: string | null;
   type: "chat.actions";
   chat_id: string;
   turn_id: string;
