@@ -156,8 +156,33 @@ but adapt it to the track: skip techniques that its "Avoid on" list rules out fo
 """
 
 
-def build_chat_system_prompt(terms: list[Term]) -> str:
-    return CHAT_SYSTEM_TEMPLATE.format(knowledge=render_map(terms), version_note=VERSION_NOTE)
+DO_MODE_ADDENDUM = """
+
+Do mode:
+- This chat is in Do mode: when the user asks you to change something in Live (mute or solo a \
+track, move volume or pan, adjust a send, toggle a top-level device on/off, or set a parameter on \
+a top-level device already on the track), call `propose_actions` once after a short, plain prose \
+summary.
+- Every proposed action is shown to the user before it runs (or shown with Undo if they enabled \
+auto-apply for that kind). Never claim you already changed Live—say what you're proposing to \
+change.
+- Give `track` exactly as named in the session. For relative volume or send changes ("pull Sub \
+Bass down 3 dB"), use `delta_db: -3` and `value: null`. For absolute targets ("-6 dB", "25L", \
+"130 %", "on"), use `value` and `delta_db: null`.
+- Before proposing a `parameter` action on a track whose settings you can't see yet, read it with \
+`read_track` first so you see its exact parameter names and current values.
+- You cannot add, remove or reorder devices in Live yet, nor edit devices inside rack chains \
+(only top-level devices and rack macros). When a request asks for any of those, always tell the \
+user plainly that you can't do it in Live yet so they have to do it by hand, do not call \
+`propose_actions` for it, and use `suggest_steps` (2 to 5 steps) instead.
+- For questions or explanations with no change requested, answer in prose only and don't call \
+`propose_actions` or `suggest_steps`.
+"""
+
+
+def build_chat_system_prompt(terms: list[Term], mode: str = "teach") -> str:
+    base = CHAT_SYSTEM_TEMPLATE.format(knowledge=render_map(terms), version_note=VERSION_NOTE)
+    return base + DO_MODE_ADDENDUM if mode == "do" else base
 
 
 def build_chat_user_message(

@@ -3,8 +3,10 @@ import { parseTarget } from "../lib/knob";
 import { type Inline, parseMarkdown } from "../lib/markdown";
 import { trackColor } from "../lib/live";
 import { load, save } from "../lib/storage";
-import type { Step, TrackRef } from "../protocol/types";
+import { canRecordAudio, startRecording, type VoiceRecorder } from "../lib/voice";
+import type { Step, TrackRef, VoiceStatus } from "../protocol/types";
 import type { Phase, Progress, Turn } from "../state/store";
+import { ActionList } from "./Actions";
 import { Icon } from "./Icon";
 import { Knob } from "./Knob";
 import { TurnUsage } from "./Usage";
@@ -79,11 +81,25 @@ interface StepCardProps {
   current: boolean;
   showTrack: boolean;
   trackColorValue: number | null;
+  canApply: boolean;
+  applied: boolean;
   onToggle(): void;
   onWhy(): void;
+  onApply(): void;
 }
 
-function StepCard({ step, number, done, current, showTrack, trackColorValue, onToggle, onWhy }: StepCardProps) {
+function stepApplicable(step: Step, canWrite: boolean): boolean {
+  return (
+    canWrite &&
+    step.on_track &&
+    !step.chain &&
+    (step.action === "enable" ||
+      step.action === "disable" ||
+      (step.action === "adjust" && !!step.parameter && !!step.value_range))
+  );
+}
+
+function StepCard({ step, number, done, current, showTrack, trackColorValue, canApply, applied, onToggle, onWhy, onApply }: StepCardProps) {
   const target = parseTarget(step.value_range);
   const adding = step.action === "add_device";
   const classes = ["step", done && "done", current && !done && "current", adding && !current && "optional"];
@@ -125,9 +141,22 @@ function StepCard({ step, number, done, current, showTrack, trackColorValue, onT
         </div>
         {!target && step.value_range && <div className="step-value-text">{step.value_range}</div>}
         <div className="step-explain">{step.explanation}</div>
-        <button className="step-why" onClick={onWhy}>
-          WHY? ›
-        </button>
+        <div className="step-footer">
+          <button className="step-why" onClick={onWhy}>
+            WHY? ›
+          </button>
+          {canApply && (
+            <button
+              type="button"
+              className="step-apply"
+              disabled={applied}
+              aria-label={`Apply step ${number}: ${stepTitle(step)}`}
+              onClick={onApply}
+            >
+              {applied ? "APPLIED" : "APPLY"}
+            </button>
+          )}
+        </div>
       </div>
     </li>
   );
@@ -165,14 +194,23 @@ interface AssistantTurnProps {
   latest: boolean;
   /** False once the prose is done and the progress line has taken over. */
   writing: boolean;
+  canWrite: boolean;
   trackColors: Map<string, number | null>;
   inContext: Set<number>;
   onAsk(text: string): void;
   onPin(track: TrackRef): void;
+  onConfirmActions(actionIds: [string, ...string[]]): void;
+  onSkipActions(actionIds: [string, ...string[]]): void;
+  onUndoActions(actionIds: [string, ...string[]]): void;
+  onApplyStep(turnId: string, stepIndex: number): void;
 }
 
-function AssistantTurn({ chatId, turn, latest, writing, trackColors, inContext, onAsk, onPin }: AssistantTurnProps) {
+function AssistantTurn({
+  chatId, turn, latest, writing, canWrite, trackColors, inContext, onAsk, onPin,
+  onConfirmActions, onSkipActions, onUndoActions, onApplyStep,
+}: AssistantTurnProps) {
   const [done, toggle] = useDoneSteps(chatId, turn.id);
+  const [appliedSteps, setAppliedSteps] = useState<Set<number>>(() => new Set());
   const steps = turn.steps ?? [];
   const current = latest ? steps.findIndex((_, i) => !done.has(i)) : -1;
   const tracks = new Set(steps.map((s) => s.track).filter(Boolean));
@@ -180,6 +218,15 @@ function AssistantTurn({ chatId, turn, latest, writing, trackColors, inContext, 
     <div className="assistant-turn">
       {turn.looked_at.length > 0 && <LookedAt tracks={turn.looked_at} inContext={inContext} onPin={onPin} />}
       {turn.text && <Prose text={turn.text} streaming={turn.pending && writing} />}
+      {turn.actions.length > 0 && (
+        <ActionList
+          actions={turn.actions}
+          canWrite={canWrite}
+          onConfirm={onConfirmActions}
+          onSkip={onSkipActions}
+          onUndo={onUndoActions}
+        />
+      )}
       {steps.length > 0 && (
         <ol className="steps" aria-label="Steps">
           {steps.map((step, i) => (
@@ -191,8 +238,14 @@ function AssistantTurn({ chatId, turn, latest, writing, trackColors, inContext, 
               current={i === current}
               showTrack={tracks.size > 1}
               trackColorValue={step.track ? (trackColors.get(step.track) ?? null) : null}
+              canApply={stepApplicable(step, canWrite)}
+              applied={appliedSteps.has(i)}
               onToggle={() => toggle(i)}
               onWhy={() => onAsk(`Why does step ${i + 1} (${stepTitle(step)}) work?`)}
+              onApply={() => {
+                setAppliedSteps((prev) => new Set([...prev, i]));
+                onApplyStep(turn.id, i);
+              }}
             />
           ))}
         </ol>
@@ -261,11 +314,16 @@ function TurnProgress({ progress }: { progress: Progress }) {
 interface ConversationProps {
   chatId: string;
   turns: Turn[] | undefined;
+  canWrite: boolean;
   trackColors: Map<string, number | null>;
   /** Track indexes already in the chat's context, so their looked-at chips don't offer a pin. */
   inContext: Set<number>;
   onAsk(text: string): void;
   onPin(track: TrackRef): void;
+  onConfirmActions(actionIds: [string, ...string[]]): void;
+  onSkipActions(actionIds: [string, ...string[]]): void;
+  onUndoActions(actionIds: [string, ...string[]]): void;
+  onApplyStep(turnId: string, stepIndex: number): void;
   /** The turn in flight, if any. */
   progress?: Progress;
   /** Shown after the turns, e.g. the offline card in a chat that already has answers. */
@@ -273,12 +331,16 @@ interface ConversationProps {
   empty?: React.ReactNode;
 }
 
-export function Conversation({ chatId, turns, trackColors, inContext, onAsk, onPin, progress, after, empty }: ConversationProps) {
+export function Conversation({
+  chatId, turns, canWrite, trackColors, inContext, onAsk, onPin,
+  onConfirmActions, onSkipActions, onUndoActions, onApplyStep, progress, after, empty,
+}: ConversationProps) {
   const end = useRef<HTMLDivElement>(null);
   const lastText = turns?.at(-1)?.text.length ?? 0;
+  const lastActions = turns?.at(-1)?.actions.length ?? 0;
   useEffect(() => {
     end.current?.scrollIntoView?.({ block: "end" });
-  }, [turns?.length, lastText, progress?.phase, progress?.detail]);
+  }, [turns?.length, lastText, lastActions, progress?.phase, progress?.detail]);
   const lastAssistant = turns ? turns.findLastIndex((t) => t.role === "assistant") : -1;
   return (
     <div className="conversation" aria-live="polite" aria-busy={turns?.some((t) => t.pending) ?? false}>
@@ -302,10 +364,15 @@ export function Conversation({ chatId, turns, trackColors, inContext, onAsk, onP
               turn={turn}
               latest={i === lastAssistant}
               writing={!progress || progress.phase === "writing"}
+              canWrite={canWrite}
               trackColors={trackColors}
               inContext={inContext}
               onAsk={onAsk}
               onPin={onPin}
+              onConfirmActions={onConfirmActions}
+              onSkipActions={onSkipActions}
+              onUndoActions={onUndoActions}
+              onApplyStep={onApplyStep}
             />
           ),
         )
@@ -322,18 +389,112 @@ interface ComposerProps {
   busy: boolean;
   placeholder: string;
   quickReplies: string[];
+  voice: VoiceStatus;
+  transcribing: boolean;
+  transcript: { requestId: string; text: string } | null;
   onSend(text: string): void;
   onAt(): void;
+  onTranscribe(audio: string, mime: string): void;
+  onConsumeTranscript(): void;
+  onVoiceError(message: string): void;
 }
 
-export function Composer({ disabled, busy, placeholder, quickReplies, onSend, onAt }: ComposerProps) {
+export function Composer({
+  disabled, busy, placeholder, quickReplies, voice, transcribing, transcript,
+  onSend, onAt, onTranscribe, onConsumeTranscript, onVoiceError,
+}: ComposerProps) {
   const [text, setText] = useState("");
+  const [recording, setRecording] = useState(false);
+  const [recMs, setRecMs] = useState(0);
+  const recorderRef = useRef<VoiceRecorder | null>(null);
+  const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!transcript) return;
+    setText((prev) => (prev.trim() ? `${prev.trimEnd()} ${transcript.text}` : transcript.text));
+    onConsumeTranscript();
+    inputRef.current?.focus();
+  }, [transcript, onConsumeTranscript]);
+
+  useEffect(() => {
+    if (!recording) {
+      setRecMs(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = setInterval(() => setRecMs(Date.now() - started), 250);
+    return () => clearInterval(timer);
+  }, [recording]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      recorderRef.current?.cancel();
+      recorderRef.current = null;
+    };
+  }, []);
+
   const submit = (value: string) => {
     const trimmed = value.trim();
     if (!trimmed || disabled || busy) return;
     onSend(trimmed);
     setText("");
   };
+
+  const toggleRecord = async () => {
+    if (recording) {
+      const rec = recorderRef.current;
+      recorderRef.current = null;
+      setRecording(false);
+      if (!rec) return;
+      try {
+        const { audio, mime } = await rec.stop();
+        if (mountedRef.current && audio) onTranscribe(audio, mime);
+      } catch (err) {
+        if (mountedRef.current) {
+          onVoiceError(err instanceof Error ? err.message : "Couldn't read the recording.");
+        }
+      }
+      return;
+    }
+    if (startingRef.current) return;
+    startingRef.current = true;
+    try {
+      const rec = await startRecording();
+      if (!mountedRef.current) {
+        rec.cancel();
+        return;
+      }
+      recorderRef.current = rec;
+      setRecording(true);
+    } catch (err) {
+      if (mountedRef.current) {
+        onVoiceError(err instanceof Error ? err.message : "Couldn't start recording.");
+      }
+    } finally {
+      startingRef.current = false;
+    }
+  };
+
+  const cancelRecord = () => {
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setRecording(false);
+  };
+
+  const micSupported = canRecordAudio();
+  const micAvailable = voice.available && micSupported;
+  const micTitle = !voice.available
+    ? (voice.reason ?? "Install vibe2knob[voice] for speech input.")
+    : !micSupported
+      ? "Audio recording isn't available in this browser."
+      : recording
+        ? "Stop recording"
+        : "Speak your request";
+
   return (
     <form
       className="composer"
@@ -342,7 +503,7 @@ export function Composer({ disabled, busy, placeholder, quickReplies, onSend, on
         submit(text);
       }}
     >
-      {quickReplies.length > 0 && !busy && !disabled && (
+      {quickReplies.length > 0 && !busy && !disabled && !recording && (
         <div className="quick">
           {quickReplies.map((q) => (
             <button type="button" key={q} onClick={() => submit(q)}>
@@ -351,11 +512,27 @@ export function Composer({ disabled, busy, placeholder, quickReplies, onSend, on
           ))}
         </div>
       )}
+      {recording && (
+        <div className="recording-bar" role="status">
+          <span className="led small bad blink" />
+          <span className="mono">RECORDING · {elapsed(recMs)}</span>
+          <button type="button" className="link-button" onClick={cancelRecord}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {transcribing && !recording && (
+        <div className="recording-bar" role="status">
+          <span className="led small on blink" />
+          <span className="mono">TRANSCRIBING…</span>
+        </div>
+      )}
       <div className="input-row">
         <label htmlFor="ask" className="sr-only">
           Describe the vibe
         </label>
         <input
+          ref={inputRef}
           id="ask"
           className="field"
           autoComplete="off"
@@ -372,7 +549,18 @@ export function Composer({ disabled, busy, placeholder, quickReplies, onSend, on
             setText(value);
           }}
         />
-        <button className="send" type="submit" aria-label="Send" disabled={disabled || busy || !text.trim()}>
+        <button
+          type="button"
+          className={`mic-btn ${recording ? "recording" : ""}`}
+          aria-label={recording ? "Stop recording" : "Speak"}
+          aria-pressed={recording}
+          title={micTitle}
+          disabled={!recording && (disabled || busy || transcribing || !micAvailable)}
+          onClick={toggleRecord}
+        >
+          <Icon name={recording ? "stop" : "mic"} size={16} />
+        </button>
+        <button className="send" type="submit" aria-label="Send" disabled={disabled || busy || recording || !text.trim()}>
           <Icon name="send" strokeWidth={2.5} />
         </button>
       </div>

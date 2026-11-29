@@ -41,16 +41,21 @@ export function Tabs({ chats, activeId, busyIds, onSelect, onClose, onNew }: Tab
 
 interface ContextBarProps {
   context: ContextSet;
+  mode: "teach" | "do";
+  canWrite: boolean;
   selected: TrackRef | null;
   tracks: TrackRef[];
   canSee: boolean;
   example: string | null;
   pickerOpen: boolean;
   onChange(context: ContextSet): void;
+  onMode(mode: "teach" | "do"): void;
   onPicker(open: boolean): void;
 }
 
-export function ContextBar({ context, selected, tracks, canSee, example, pickerOpen, onChange, onPicker }: ContextBarProps) {
+export function ContextBar({
+  context, mode, canWrite, selected, tracks, canSee, example, pickerOpen, onChange, onMode, onPicker,
+}: ContextBarProps) {
   const byIndex = new Map(tracks.map((t) => [t.index, t]));
   const pinned = context.pinned.map((i) => byIndex.get(i)).filter((t): t is TrackRef => !!t);
   const inContext = new Set(context.pinned);
@@ -116,6 +121,31 @@ export function ContextBar({ context, selected, tracks, canSee, example, pickerO
         {canSee && !general && pinned.length === 0 && inSummary > 0 && (
           <span className="summary-count">+{inSummary} in summary</span>
         )}
+        <div className="mode-toggle" role="group" aria-label="Chat mode">
+          <button
+            type="button"
+            className={mode === "teach" ? "active" : ""}
+            aria-pressed={mode === "teach"}
+            onClick={() => {
+              if (mode !== "teach") onMode("teach");
+            }}
+          >
+            Teach
+          </button>
+          <button
+            type="button"
+            className={mode === "do" ? "active" : ""}
+            aria-pressed={mode === "do"}
+            disabled={!canWrite && mode !== "do"}
+            title={!canWrite ? "Connect Live to use Do mode" : "Propose changes to apply in Live"}
+            onClick={() => {
+              if (mode !== "do") onMode("do");
+            }}
+          >
+            {mode === "do" && <span className="led small on" aria-hidden="true" />}
+            Do
+          </button>
+        </div>
       </div>
       <div className="context-line">{line}</div>
       {pickerOpen && (

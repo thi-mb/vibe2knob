@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="Status: v0.2" src="https://img.shields.io/badge/status-v0.2-ffb547?style=flat-square">
+  <img alt="Status: v0.3" src="https://img.shields.io/badge/status-v0.3-ffb547?style=flat-square">
   <a href="https://github.com/thi-mb/vibe2knob/blob/main/LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-ffb547?style=flat-square"></a>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-only-2a2622?style=flat-square&logo=apple&logoColor=white">
   <img alt="Ableton Live 11 and 12" src="https://img.shields.io/badge/Ableton%20Live-11%20%7C%2012-2a2622?style=flat-square">
@@ -32,9 +32,11 @@ https://github.com/user-attachments/assets/d3dd7c8f-d99a-4f13-8e09-6fe435dbef6a
   arrangement.
 - **It answers in knob moves.** Each step names a stock device and parameter with a target
   range, says why it works, and tells you what to listen for.
-- **You stay in control.** Nothing in Live changes unless you change it.
+- **You stay in control.** Teach is the default: nothing in Live changes unless you change it.
+  Switch a chat to **Do** mode (or click **Apply** on an on-track step) to let vibe2knob apply
+  changes directly—always shown, confirmed and undoable.
 
-> **Status: v0.2.** Mac only, Live 11 and 12 (tested on Live 11). Bring your own Claude API key,
+> **Status: v0.3.** Mac only, Live 11 and 12 (tested on Live 11). Bring your own Claude API key,
 > or run a model locally with Ollama. It's early, so expect rough edges and please open issues.
 
 ## Quick start
@@ -95,6 +97,14 @@ changed. To run it from a git checkout instead, see
   message re-reads your tracks, so the next answer starts from what you actually did.
 - **Timing.** It knows which tracks play together and where, from the arrangement and its
   locators, so "the low end is muddy in the drop" means something.
+- **Do mode.** Flip a chat from **Teach** to **Do** to propose direct changes in Live (mute,
+  solo, volume, pan, sends, top-level devices and parameters). Every action shows its before and
+  after values, waits for confirmation (unless you opt in to auto-apply for specific action kinds
+  in Settings), and can be undone safely. You can also click **Apply** on any on-track step card
+  in Teach mode.
+- **Speech input.** Install the optional `vibe2knob[voice]` extra (`faster-whisper`) to speak
+  requests from the panel composer; local Whisper transcribes your audio into the input box so
+  you can review before sending.
 - **Light and dark.** The panel follows your Mac's appearance, or you pick one in Settings.
 - **Cost.** Each chat shows what it has cost so far, and Settings > Usage breaks it down by day,
   model and part of the prompt.
@@ -154,10 +164,10 @@ vibe2knob terms           # the words it knows
 
 ## Roadmap
 
-- **v0.2:** Session view timing, a tool to ask what plays in a range of bars, tracks the model
-  reads on its own, and `pipx install vibe2knob`.
-- **v0.3:** speech input, and a Do mode that makes changes in Live for you, always shown,
-  confirmed and undoable.
+- **v0.2 (shipped):** Session view timing, a tool to ask what plays in a range of bars, tracks
+  the model reads on its own, and `pipx install vibe2knob`.
+- **v0.3 (shipped):** speech input (local Whisper via `vibe2knob[voice]`), and a Do mode that
+  makes changes in Live for you, always shown, confirmed and undoable.
 - **v0.4:** our own remote script in place of AbletonOSC, for exact timing and loading devices.
 - **v0.5:** the panel on your phone.
 

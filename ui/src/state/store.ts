@@ -2,6 +2,7 @@
 // here is pure so it can be tested without a browser.
 
 import type {
+  Action as LiveAction,
   ChatStatus,
   ChatSummary,
   ChatTurn,
@@ -13,9 +14,12 @@ import type {
   Usage,
   UsageBudget,
   UsageReport,
+  VoiceStatus,
 } from "../protocol/types";
 
 export type UsageRange = UsageReport["range"];
+export type ActionKind = LiveAction["kind"];
+export type ChatMode = ChatSummary["mode"];
 
 /** What the panel can change in settings.update. */
 export interface SettingsChange {
@@ -24,6 +28,8 @@ export interface SettingsChange {
   api_key?: string;
   /** 0 turns the limit off. */
   monthly_budget_usd?: number;
+  default_mode?: ChatMode;
+  auto_actions?: ActionKind[];
 }
 
 /** "rejected" is a bad token (relaunch the panel); "offline" is a hub that went away. */
@@ -46,6 +52,8 @@ export interface Turn {
   usage: Usage | null;
   /** Tracks the model read for this answer, in the order it read them. */
   looked_at: TrackRef[];
+  /** Do mode actions (and step.apply actions) on this turn, latest status. */
+  actions: LiveAction[];
 }
 
 /** What a running turn is on. "writing" is implied by its prose arriving. */
@@ -91,14 +99,20 @@ export interface PanelState {
   usage: UsageReport | null;
   /** This month's spend against the monthly limit; null while no limit is set. */
   budget: UsageBudget | null;
+  /** Local speech-to-text availability, reported on welcome. */
+  voice: VoiceStatus;
+  /** In-flight voice.transcribe request_id, if any. */
+  transcribing: string | null;
+  /** Latest transcript waiting for the composer to pick up. */
+  transcript: { requestId: string; text: string } | null;
 }
 
 export const initialState: PanelState = {
   connection: "connecting",
   ready: false,
   hubVersion: null,
-  live: { connected: false, selected_track: null, detail: null, example: null },
-  settings: { provider: "claude", model: null, api_key_set: false, monthly_budget_usd: null },
+  live: { connected: false, selected_track: null, detail: null, example: null, can_write: false },
+  settings: { provider: "claude", model: null, api_key_set: false, monthly_budget_usd: null, default_mode: "teach", auto_actions: [] },
   examples: [],
   tracks: [],
   chats: [],
@@ -112,6 +126,9 @@ export const initialState: PanelState = {
   usageRange: "30d",
   usage: null,
   budget: null,
+  voice: { available: false, reason: null, model: null },
+  transcribing: null,
+  transcript: null,
 };
 
 export type Action =
@@ -122,7 +139,10 @@ export type Action =
   | { type: "user-sent"; chatId: string; requestId: string; text: string; at: string }
   | { type: "show"; view: View }
   | { type: "usage-range"; range: UsageRange }
-  | { type: "dismiss-notice" };
+  | { type: "dismiss-notice" }
+  | { type: "notice"; message: string }
+  | { type: "voice-started"; requestId: string }
+  | { type: "voice-consumed" };
 
 function blankTurn(id: string, role: Turn["role"], at: string): Turn {
   return {
@@ -138,6 +158,7 @@ function blankTurn(id: string, role: Turn["role"], at: string): Turn {
     error: null,
     usage: null,
     looked_at: [],
+    actions: [],
   };
 }
 
@@ -155,6 +176,7 @@ function fromHistory(turn: ChatTurn): Turn {
     error: turn.error,
     usage: turn.usage,
     looked_at: turn.looked_at ?? [],
+    actions: turn.actions ?? [],
   };
 }
 
@@ -229,6 +251,9 @@ function onHub(state: PanelState, m: HubEnvelope): PanelState {
         pendingCreate: null,
         // The hub sends usage.budget right after the welcome when a limit is set.
         budget: null,
+        voice: m.voice,
+        transcribing: null,
+        transcript: null,
       };
     }
     case "live.status":
@@ -312,7 +337,23 @@ function onHub(state: PanelState, m: HubEnvelope): PanelState {
         ([id, p]) => id === m.chat_id || (m.request_id !== null && p.requestId === m.request_id),
       );
       const next = refused ? withoutProgress(state, refused[0]) : state;
-      return { ...next, notice: m.message };
+      const transcribing = m.request_id && state.transcribing === m.request_id ? null : next.transcribing;
+      return { ...next, transcribing, notice: m.message };
+    }
+    case "chat.actions": {
+      const existing = (state.turns[m.chat_id] ?? []).find((t) => t.id === m.turn_id);
+      const updated = withTurn(state, m.chat_id, m.turn_id, (t) => ({ ...t, actions: m.actions }));
+      return existing?.pending ? writing(updated, m.chat_id) : updated;
+    }
+    case "voice.transcript": {
+      const transcribing = state.transcribing === m.request_id ? null : state.transcribing;
+      if (m.error) {
+        return { ...state, transcribing, notice: m.error };
+      }
+      if (m.text) {
+        return { ...state, transcribing, transcript: { requestId: m.request_id, text: m.text } };
+      }
+      return { ...state, transcribing };
     }
   }
 }
@@ -347,8 +388,14 @@ export function reducer(state: PanelState, action: Action): PanelState {
       return { ...state, view: action.view, testResult: action.view === "settings" ? null : state.testResult };
     case "dismiss-notice":
       return { ...state, notice: null };
+    case "notice":
+      return { ...state, notice: action.message };
     case "usage-range":
       return { ...state, usageRange: action.range };
+    case "voice-started":
+      return { ...state, transcribing: action.requestId };
+    case "voice-consumed":
+      return { ...state, transcript: null };
   }
 }
 

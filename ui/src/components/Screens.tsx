@@ -1,9 +1,19 @@
 import { useState } from "react";
-import type { LiveStatus, Settings, TrackRef, UsageBudget, UsageReport } from "../protocol/types";
-import type { SettingsChange, UsageRange } from "../state/store";
+import type { LiveStatus, Settings, TrackRef, UsageBudget, UsageReport, VoiceStatus } from "../protocol/types";
+import type { ActionKind, SettingsChange, UsageRange } from "../state/store";
 import { modelName } from "../lib/usage";
 import { Icon } from "./Icon";
 import { UsageSection } from "./Usage";
+
+const AUTO_ACTION_KINDS: Array<{ kind: ActionKind; label: string }> = [
+  { kind: "mute", label: "Mute" },
+  { kind: "solo", label: "Solo" },
+  { kind: "volume", label: "Volume" },
+  { kind: "pan", label: "Pan" },
+  { kind: "send", label: "Sends" },
+  { kind: "device_on", label: "Device on/off" },
+  { kind: "parameter", label: "Parameters" },
+];
 
 export const CLAUDE_MODELS = [
   { id: "claude-haiku-5-5", label: "Haiku 5.5 · fast and cheap (recommended)" },
@@ -325,6 +335,7 @@ interface SettingsProps {
   settings: Settings;
   testResult: string | null;
   live: LiveStatus;
+  voice: VoiceStatus;
   hubVersion: string | null;
   theme: Theme;
   onSave: ModelFormProps["onSave"];
@@ -340,7 +351,14 @@ interface SettingsProps {
 }
 
 export function SettingsPage(props: SettingsProps) {
-  const { settings, testResult, live, hubVersion, theme } = props;
+  const { settings, testResult, live, voice, hubVersion, theme } = props;
+  const autoSet = new Set(settings.auto_actions);
+  const toggleAuto = (kind: ActionKind) => {
+    const next = autoSet.has(kind)
+      ? settings.auto_actions.filter((k) => k !== kind)
+      : [...settings.auto_actions, kind];
+    props.onSave({ auto_actions: next });
+  };
   return (
     <div className="settings">
       <section aria-labelledby="s-model">
@@ -348,6 +366,54 @@ export function SettingsPage(props: SettingsProps) {
           Model
         </div>
         <ModelForm settings={settings} testResult={testResult} onSave={props.onSave} onTest={props.onTest} />
+      </section>
+      <section aria-labelledby="s-do">
+        <div className="label" id="s-do">
+          Do mode
+        </div>
+        <div className="form-row">
+          <div className="hint">Default mode for new chats</div>
+          <div className="segmented" role="group" aria-label="Default chat mode">
+            {(["teach", "do"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                aria-pressed={settings.default_mode === m}
+                onClick={() => props.onSave({ default_mode: m })}
+              >
+                {m === "teach" ? "Teach (default)" : "Do"}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="form-row">
+          <div className="hint">Apply without asking first (always shown and undoable)</div>
+          <div className="auto-actions-grid" role="group" aria-label="Auto-apply actions">
+            {AUTO_ACTION_KINDS.map(({ kind, label }) => (
+              <label key={kind} className="auto-check">
+                <input
+                  type="checkbox"
+                  checked={autoSet.has(kind)}
+                  onChange={() => toggleAuto(kind)}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      </section>
+      <section aria-labelledby="s-voice">
+        <div className="label" id="s-voice">
+          Voice
+        </div>
+        <div className="check-item">
+          <span className={`led ${voice.available ? "ok" : ""}`} />
+          <div>
+            {voice.available
+              ? `Local speech-to-text ready${voice.model ? ` (${voice.model})` : ""}`
+              : (voice.reason ?? "Install vibe2knob[voice] for speech input.")}
+          </div>
+        </div>
       </section>
       <UsageSection
         report={props.usage}

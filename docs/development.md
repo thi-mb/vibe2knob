@@ -86,7 +86,8 @@ For the hub, `LiveBridge` is the one owner of the connection: a background loop 
 everything on port 11001 and routes each reply to its request or each listener push to its
 subscribers, while a watcher pings Live every 3 s and follows the selected track.
 `FakeLive` gives the same interface from the files in `fixtures/`, for tests and work without
-Live. Writes (mute, solo, parameters) are part of the interface but not built yet.
+Live. Writes (mute, solo, volume, panning, sends, device on/off, top-level parameters) read back
+the value Live took in the same tick (`python3 -m live_bridge --set ...`, `--params`, `--check-writes`).
 
 The JSON for one track is described in [track-state-format.md](track-state-format.md).
 

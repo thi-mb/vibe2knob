@@ -24,6 +24,25 @@ def test_chats_round_trip_and_close(store):
     assert (store.closed_dir / f"{a.id}.json").exists()
 
 
+def test_v02_chat_file_loads_with_teach_defaults(store):
+    store.chats_dir.mkdir(parents=True)
+    path = store.chats_dir / "oldchat1.json"
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "id": "oldchat1",
+        "title": "Legacy pad",
+        "context": {"follow_selection": True, "pinned": []},
+        "turns": [
+            {"role": "user", "id": "u1", "text": "wider"},
+            {"role": "assistant", "id": "t1", "text": "Use Utility."},
+        ],
+    }))
+    chats, problems = store.load_chats()
+    assert problems == [] and len(chats) == 1
+    assert chats[0].mode == "teach"
+    assert chats[0].turns[1].actions == []
+
+
 def test_unreadable_chats_are_skipped_and_kept(store):
     store.chats_dir.mkdir(parents=True)
     newer = store.chats_dir / "abc.json"
@@ -50,6 +69,11 @@ def test_settings(store):
     assert store.load_settings().monthly_budget_usd is None
     store.save_settings(StoredSettings(monthly_budget_usd=5.0))
     assert store.load_settings().monthly_budget_usd == 5.0
+    # A v0.2 file (no Do mode settings) loads in Teach, asking before every action.
+    store.settings_path.write_text(json.dumps({"schema_version": 1, "provider": "claude",
+                                               "model": None, "monthly_budget_usd": None}))
+    old = store.load_settings()
+    assert old.default_mode == "teach" and old.auto_actions == []
     store.settings_path.write_text(json.dumps({"schema_version": 2}))
     with pytest.raises(ValueError, match="newer"):
         store.load_settings()
