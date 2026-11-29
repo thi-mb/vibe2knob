@@ -83,6 +83,8 @@ interface StepCardProps {
   trackColorValue: number | null;
   canApply: boolean;
   applied: boolean;
+  applying: boolean;
+  unconfirmed: boolean;
   onToggle(): void;
   onWhy(): void;
   onApply(): void;
@@ -99,7 +101,10 @@ function stepApplicable(step: Step, canWrite: boolean): boolean {
   );
 }
 
-function StepCard({ step, number, done, current, showTrack, trackColorValue, canApply, applied, onToggle, onWhy, onApply }: StepCardProps) {
+function StepCard({
+  step, number, done, current, showTrack, trackColorValue, canApply, applied, applying,
+  unconfirmed, onToggle, onWhy, onApply,
+}: StepCardProps) {
   const target = parseTarget(step.value_range);
   const adding = step.action === "add_device";
   const classes = ["step", done && "done", current && !done && "current", adding && !current && "optional"];
@@ -149,11 +154,12 @@ function StepCard({ step, number, done, current, showTrack, trackColorValue, can
             <button
               type="button"
               className="step-apply"
-              disabled={applied}
+              disabled={applied || applying || unconfirmed}
+              aria-busy={applying}
               aria-label={`Apply step ${number}: ${stepTitle(step)}`}
               onClick={onApply}
             >
-              {applied ? "APPLIED" : "APPLY"}
+              {applied ? "APPLIED" : applying ? "APPLYING…" : unconfirmed ? "CHECK ACTION" : "APPLY"}
             </button>
           )}
         </div>
@@ -195,6 +201,7 @@ interface AssistantTurnProps {
   /** False once the prose is done and the progress line has taken over. */
   writing: boolean;
   canWrite: boolean;
+  pendingSteps: Set<string>;
   trackColors: Map<string, number | null>;
   inContext: Set<number>;
   onAsk(text: string): void;
@@ -206,11 +213,10 @@ interface AssistantTurnProps {
 }
 
 function AssistantTurn({
-  chatId, turn, latest, writing, canWrite, trackColors, inContext, onAsk, onPin,
+  chatId, turn, latest, writing, canWrite, pendingSteps, trackColors, inContext, onAsk, onPin,
   onConfirmActions, onSkipActions, onUndoActions, onApplyStep,
 }: AssistantTurnProps) {
   const [done, toggle] = useDoneSteps(chatId, turn.id);
-  const [appliedSteps, setAppliedSteps] = useState<Set<number>>(() => new Set());
   const steps = turn.steps ?? [];
   const current = latest ? steps.findIndex((_, i) => !done.has(i)) : -1;
   const tracks = new Set(steps.map((s) => s.track).filter(Boolean));
@@ -229,25 +235,27 @@ function AssistantTurn({
       )}
       {steps.length > 0 && (
         <ol className="steps" aria-label="Steps">
-          {steps.map((step, i) => (
-            <StepCard
-              key={i}
-              step={step}
-              number={i + 1}
-              done={done.has(i)}
-              current={i === current}
-              showTrack={tracks.size > 1}
-              trackColorValue={step.track ? (trackColors.get(step.track) ?? null) : null}
-              canApply={stepApplicable(step, canWrite)}
-              applied={appliedSteps.has(i)}
-              onToggle={() => toggle(i)}
-              onWhy={() => onAsk(`Why does step ${i + 1} (${stepTitle(step)}) work?`)}
-              onApply={() => {
-                setAppliedSteps((prev) => new Set([...prev, i]));
-                onApplyStep(turn.id, i);
-              }}
-            />
-          ))}
+          {steps.map((step, i) => {
+            const action = turn.actions.findLast((item) => item.step_index === i);
+            return (
+              <StepCard
+                key={i}
+                step={step}
+                number={i + 1}
+                done={done.has(i)}
+                current={i === current}
+                showTrack={tracks.size > 1}
+                trackColorValue={step.track ? (trackColors.get(step.track) ?? null) : null}
+                canApply={!turn.pending && stepApplicable(step, canWrite)}
+                applied={action?.status === "applied"}
+                applying={pendingSteps.has(`${turn.id}:${i}`)}
+                unconfirmed={action?.status === "unconfirmed"}
+                onToggle={() => toggle(i)}
+                onWhy={() => onAsk(`Why does step ${i + 1} (${stepTitle(step)}) work?`)}
+                onApply={() => onApplyStep(turn.id, i)}
+              />
+            );
+          })}
         </ol>
       )}
       {turn.listen_for && (
@@ -315,6 +323,7 @@ interface ConversationProps {
   chatId: string;
   turns: Turn[] | undefined;
   canWrite: boolean;
+  pendingSteps: Set<string>;
   trackColors: Map<string, number | null>;
   /** Track indexes already in the chat's context, so their looked-at chips don't offer a pin. */
   inContext: Set<number>;
@@ -332,7 +341,7 @@ interface ConversationProps {
 }
 
 export function Conversation({
-  chatId, turns, canWrite, trackColors, inContext, onAsk, onPin,
+  chatId, turns, canWrite, pendingSteps, trackColors, inContext, onAsk, onPin,
   onConfirmActions, onSkipActions, onUndoActions, onApplyStep, progress, after, empty,
 }: ConversationProps) {
   const end = useRef<HTMLDivElement>(null);
@@ -365,6 +374,7 @@ export function Conversation({
               latest={i === lastAssistant}
               writing={!progress || progress.phase === "writing"}
               canWrite={canWrite}
+              pendingSteps={pendingSteps}
               trackColors={trackColors}
               inContext={inContext}
               onAsk={onAsk}

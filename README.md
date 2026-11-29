@@ -109,6 +109,10 @@ changed. To run it from a git checkout instead, see
 - **Cost.** Each chat shows what it has cost so far, and Settings > Usage breaks it down by day,
   model and part of the prompt.
 
+If you're upgrading from v0.3.0, run `vibe2knob setup-live` and restart Live to enable the
+updated Apply and Undo controls. Generate fresh steps and actions for any changes you want to
+make from an older chat. The new controls bind writes to the Live Set where they were proposed.
+
 ## Privacy and cost
 
 - **Your key stays on your Mac.** It's kept in the Keychain (or read from `ANTHROPIC_API_KEY`) and

@@ -204,7 +204,9 @@ export function useHub(): [PanelState, HubActions] {
         trySend(client(), { type: "action.undo", chat_id: chatId, action_ids: actionIds });
       },
       applyStep(chatId, turnId, stepIndex) {
-        trySend(client(), { type: "step.apply", chat_id: chatId, turn_id: turnId, step_index: stepIndex });
+        const requestId = trySend(client(), { type: "step.apply", chat_id: chatId, turn_id: turnId, step_index: stepIndex });
+        if (requestId) dispatch({ type: "step-applying", requestId, turnId, stepIndex });
+        else dispatch({ type: "notice", message: "The hub is offline. Reconnect to apply this step." });
       },
       transcribeVoice(audio, mime) {
         const c = client();

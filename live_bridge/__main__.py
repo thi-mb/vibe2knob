@@ -14,7 +14,7 @@
     python3 -m live_bridge --set send 3 0 0.4          # track 3, send A
     python3 -m live_bridge --set device_on 3 1 off     # track 3, device 1
     python3 -m live_bridge --set parameter 3 1 5 0.25  # track 3, device 1, parameter 5
-    python3 -m live_bridge --check-writes    # does Live take writes?
+    python3 -m live_bridge --check-writes    # is the guarded write extension available?
 """
 
 import argparse
@@ -161,7 +161,7 @@ def main(argv=None):
                             f"{k} {v}" for k, v in _SET_USAGE.items()))
     parser.add_argument("--params", nargs=2, type=int, metavar=("TRACK", "DEVICE"),
                         help="print a device's parameters with ranges and display strings")
-    parser.add_argument("--check-writes", action="store_true", help="check that Live takes writes")
+    parser.add_argument("--check-writes", action="store_true", help="check for guarded writes without editing Live")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--timeout", type=float, default=2.0, help="seconds to wait for Live")
     args = parser.parse_args(argv)
@@ -197,7 +197,8 @@ def main(argv=None):
                 return 0
             if args.check_writes:
                 ok = live.check_writes()
-                print("Live takes writes." if ok else "Live didn't take a write.")
+                print("Guarded writes are available." if ok else
+                      "Guarded writes are unavailable. Run vibe2knob setup-live and restart Live.")
                 return 0 if ok else 1
             if args.track is None:
                 state = live.selected_track_state()

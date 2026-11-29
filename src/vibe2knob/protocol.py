@@ -105,7 +105,7 @@ ChatMode = Literal["teach", "do"]
 
 ActionKind = Literal["mute", "solo", "volume", "pan", "send", "device_on", "parameter"]
 
-ActionStatus = Literal["proposed", "applied", "skipped", "failed", "undone"]
+ActionStatus = Literal["proposed", "applied", "skipped", "failed", "undone", "unconfirmed"]
 
 
 class Action(_Shape):
@@ -126,6 +126,7 @@ class Action(_Shape):
     )
     after: str = Field(description="The value to set, as Live would show it, e.g. \"-3.0 dB\".")
     status: ActionStatus = "proposed"
+    step_index: int | None = Field(default=None, description="The Teach step that created this action.")
     note: str | None = Field(
         default=None, description="Why it failed or was skipped, or what the hub corrected."
     )
@@ -452,7 +453,7 @@ class ChatDone(_Message):
     usage: Usage | None = Field(default=None, description="What the turn used, if it got that far.")
 
 
-class ChatActions(_Message):
+class ChatActions(_Request):
     """A turn's actions, all of them with their latest status. Sent when they are proposed
     and whenever any one's status changes."""
 

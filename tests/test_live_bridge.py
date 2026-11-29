@@ -2,12 +2,16 @@ import json
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from live_bridge import CONNECTED, OFFLINE, RECONNECTING, FakeLive, LiveBridge, LiveError
 from live_bridge import NotSupportedYet
 from live_bridge.osc import OscClient, decode_message, encode_message
+from live_bridge.vendor.AbletonOSC.vibe2knob_api import register
+from vibe2knob.actions import StoredAction, apply_action, undo_action
+from vibe2knob.protocol import TrackRef
 
 from .conftest import FIXTURES
 
@@ -92,6 +96,8 @@ class FakeAbletonOSC:
             return [120.0]
         if address == "/live/application/get/version":
             return [11, 3]
+        if address == "/vibe2knob/capabilities":
+            return [args[0], "1"] if not self.read_only else None
         if address == "/live/song/undo":
             self.undos += 1
             return None
@@ -334,7 +340,7 @@ def test_a_write_live_refuses_is_an_error(live_set):
         live.set_mute(0, not live.track_state(0)["track"]["mixer"]["mute"])
     with pytest.raises(LiveError, match="out of range"):
         live.set_parameter(0, 1, 2, 0.75)
-    assert live.check_writes() is True  # setting mute to what it is changes nothing
+    assert live.check_writes() is False
 
 
 def test_writes_check_values_before_sending(live_set):
@@ -372,9 +378,74 @@ def test_check_writes(live_set):
     server, connect = live_set
     live = connect()
     assert live.check_writes() is True
-    assert ("/live/track/set/mute", [0, 0]) in server.writes
+    assert not server.writes
     server.down = True
     assert live.check_writes() is False
+
+
+def test_guarded_write_recovers_a_lost_reply_and_never_crosses_sets(live_set, monkeypatch):
+    server, connect = live_set
+    live = connect()
+
+    class LiveObject(SimpleNamespace):
+        __eq__ = object.__eq__
+
+    class Attack:
+        name, value, min, max, is_quantized = "Attack", 3.0, 0.0, 6.0, True
+
+        def str_for_value(self, raw):
+            return ("0.1 ms", "0.3 ms", "1 ms", "10 ms", "30 ms", "50 ms", "100 ms")[int(raw)]
+
+    attack = Attack()
+    device = LiveObject(name="Glue Compressor", parameters=[attack])
+    vocal = LiveObject(name="Vocal", devices=[device], mute=False)
+    song = LiveObject(master_track=object(), tracks=[vocal], return_tracks=[])
+    handlers = {}
+    register(SimpleNamespace(add_handler=handlers.__setitem__), lambda: song)
+    lost = {"/vibe2knob/write", "/vibe2knob/receipt"}
+    original = server._answer
+
+    def reply(address, args):
+        if address not in handlers:
+            return original(address, args)
+        result = handlers[address](args)
+        return None if address in lost else result
+
+    monkeypatch.setattr(server, "_answer", reply)
+    ctx = live.write_context()
+    track_id, _, (device_id,) = ctx["tracks"][0]
+    action = StoredAction(
+        kind="parameter", track=TrackRef(index=0, name="Vocal", type="audio"),
+        track_index=0, device="Glue Compressor", parameter="Attack", after="30 ms",
+        device_index=0, parameter_index=0, session_id=ctx["session_id"],
+        track_id=track_id, device_id=device_id,
+    )
+    assert live.resolve_parameter_value(action.target(), None, "10ms") == (3.0, "10 ms")
+    action.after_raw, action.after = live.resolve_parameter_value(action.target(), None, "30 ms")
+    assert action.after_raw == 4.0
+    with pytest.raises(LiveError, match="couldn't match"):
+        live.resolve_parameter_value(action.target(), None, "20 ms")
+    applied = apply_action(action, live)
+    assert applied.status == "unconfirmed" and attack.value == 4.0
+    assert server.received.count("/vibe2knob/write") == 1
+
+    lost.clear()
+    undone = undo_action(applied, live)
+    assert undone.status == "undone" and attack.value == 3.0
+    assert undone.before == "10 ms"
+
+    lost.add("/vibe2knob/write")
+    applied = apply_action(action, live)
+    assert applied.status == "applied"
+    lost.clear()
+    second_attack = Attack()
+    second_attack.value = 4.0
+    song = LiveObject(master_track=object(), tracks=[
+        LiveObject(name="Vocal", devices=[LiveObject(name="Glue Compressor", parameters=[second_attack])]),
+    ], return_tracks=[])
+    refused = undo_action(applied, live)
+    assert refused.status == "applied" and "Live Set changed" in refused.note
+    assert second_attack.value == 4.0
 
 
 # Watching
@@ -413,7 +484,7 @@ def test_health_goes_reconnecting_then_offline_and_resubscribes(live_set):
     live.subscribe_status(lambda status, detail: statuses.append(status))
     live.start()
     assert _wait_for(lambda: statuses == [CONNECTED])
-    assert server.listening
+    assert _wait_for(lambda: server.listening)
 
     server.down = True
     assert _wait_for(lambda: statuses == [CONNECTED, RECONNECTING, OFFLINE])
@@ -423,7 +494,7 @@ def test_health_goes_reconnecting_then_offline_and_resubscribes(live_set):
     server.restart()
     server.selected = 1
     assert _wait_for(lambda: statuses[-1] == CONNECTED)
-    assert server.listening
+    assert _wait_for(lambda: server.listening)
     assert _wait_for(lambda: live.selected == 1)
 
 

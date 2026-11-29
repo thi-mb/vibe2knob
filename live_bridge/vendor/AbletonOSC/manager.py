@@ -3,6 +3,7 @@ from _Framework.EncoderElement import EncoderElement
 import Live
 
 from . import abletonosc
+from . import vibe2knob_api
 
 import importlib
 import traceback
@@ -88,6 +89,7 @@ class Manager(ControlSurface):
         self.osc_server.add_handler("/live/api/get/log_level", get_log_level_callback)
         self.osc_server.add_handler("/live/api/set/log_level", set_log_level_callback)
         self.osc_server.add_handler("/live/api/show_message", show_message_callback)
+        vibe2knob_api.register(self.osc_server, lambda: Live.Application.get_application().get_document())
 
         with self.component_guard():
             self.handlers = [
